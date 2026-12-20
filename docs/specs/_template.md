@@ -41,7 +41,7 @@ Exact automated and manual checks required before opening a PR:
 
 - [ ] `pnpm test` (or `cd anycode-editor/core && pnpm test -- --run` for core-only changes)
 - [ ] `cd anycode && pnpm build`
-- [ ] `cd anycode-backend && cargo test` and `cargo fmt --check`
+- [ ] `cd anycode-backend && cargo test` (and `rustfmt --edition 2024 --check` on touched Rust files)
 - [ ] `pnpm test:demo` / manual browser or perf check (describe specific scenario)
 
 ## 7. X Launch Notes (Optional)

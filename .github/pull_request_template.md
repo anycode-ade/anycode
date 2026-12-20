@@ -20,7 +20,7 @@ List exact commands run and observed results:
 - [ ] `cd anycode-editor/core && pnpm test -- --run`
 - [ ] `cd anycode && pnpm build`
 - [ ] `cd anycode-backend && cargo test`
-- [ ] `cd anycode-backend && cargo fmt --check`
+- [ ] `rustfmt --edition 2024 --check <touched .rs files>` (when touching Rust files)
 - [ ] `pnpm test:demo` / manual browser verification (if UI or editor changed)
 
 ## Pre-PR Review

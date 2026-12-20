@@ -81,9 +81,9 @@ cd anycode && pnpm build
 # Demo Playwright tests (when touching UI, editor rendering, or demo mode)
 pnpm test:demo
 
-# Backend tests and formatting check
+# Backend tests (check formatting on touched Rust files only — avoid repo-wide formatting diffs)
 cd anycode-backend && cargo test
-cd anycode-backend && cargo fmt --check
+rustfmt --edition 2024 --check <touched .rs files>
 ```
 
 Do not treat a task as complete based on reasoning alone; report the exact commands run and their results.
@@ -137,7 +137,7 @@ Common shortcuts are also defined in `justfile` (`just --list`).
 - `agents.ts` — AI agent configuration
 - `workspace.ts` — Multi-root workspace helpers
 - `demoSocket.ts` — In-browser mock socket for demo mode
-- `components/` — Editor, agent, terminal, and UI components
+- `components/`, `features/`, `hooks/` — Editor, agent, terminal, feature modules, and React hooks
 
 ### Agent UI Package (`anycode-agent/src/`)
 - Standalone React ACP session UI using slot-based Inversion of Control (`AgentSession`, custom code/diff/terminal/avatar slots).
@@ -186,7 +186,7 @@ The editor uses virtualized rendering for speed and low memory overhead:
 - Keep components and editor hot paths allocation-light
 
 ### Rust
-- Standard formatting (`cargo fmt`)
+- Standard formatting (`rustfmt --edition 2024` on touched files; avoid unrelated repo-wide formatting diffs)
 - Error handling with `anyhow`
 - Async/await with Tokio; avoid holding mutexes across blocking I/O
 

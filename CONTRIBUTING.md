@@ -44,9 +44,9 @@ cd anycode && pnpm build
 # Demo E2E tests (for UI / editor / demo changes)
 pnpm test:demo
 
-# Rust backend tests and formatting
+# Rust backend tests and formatting on touched files
 cd anycode-backend && cargo test
-cd anycode-backend && cargo fmt --check
+rustfmt --edition 2024 --check <touched .rs files>
 ```
 
 ## Review Process
