@@ -31,7 +31,7 @@ The goal is lightweight, VS Code-style inline conflict resolution actions (`Acce
 - **Files / Packages Touched:**
   - `anycode-editor/core/src/` (conflict parser helper + edit action)
   - `anycode-editor/core/src/renderer/` (virtualized inline action header rendering)
-  - `anycode-editor/core/src/*.test.ts` (parser & edit transformation tests)
+  - `anycode-editor/core/tests/*.test.ts` (parser & edit transformation tests)
   - `anycode/features/editor/` (optional styling / theme tokens)
 
 ## 4. Performance & Footprint

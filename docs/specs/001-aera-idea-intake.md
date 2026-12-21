@@ -43,7 +43,7 @@ Zero runtime impact on Anycode frontend, editor, or backend. Uses only read-only
 
 ## 5. Acceptance Criteria
 
-- [ ] `docs/specs/001-aera-idea-intake.md` is reviewed and approved by a maintainer.
+- [x] `docs/specs/001-aera-idea-intake.md` is reviewed and approved by a maintainer.
 - [ ] `docs/aera-intake.md` exists with baseline cursor `97a9b52` (`2026-12-21`) and initial triage entries linked to `#16`, `#41`, `#42`, `#43`, `#44`, and `#45`.
 - [ ] Documented filtering rules explicitly exclude GPUI-only changes, already-implemented features (`ProjectsPanel`, `HistoryPanel`, `AcpQueue`, checkpoints, templates, profiles), and active `anycode-remote` work.
 - [ ] Intake workflow enforces a human approval gate: candidates are handed to a maintainer with rationale, and only explicitly approved items become Issues/Specs.

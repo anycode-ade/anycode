@@ -21,7 +21,7 @@ Adding elicitation lets ACP agents ask crisp, structured questions directly insi
 ## 3. Design & Contracts
 
 - **Protocol / API:**
-  - Verify exact elicitation types exposed by the pinned `agent_client_protocol` crate in `anycode-backend`.
+  - Verify exact elicitation types exposed by the pinned `agent-client-protocol` (`2.2.0`) / `agent-client-protocol-schema` (`1.9.1`) crates in `anycode-backend/Cargo.toml`.
   - Forward server -> client elicitation requests over existing `acp:*` Socket.IO namespace with a unique request ID and structured schema/fields.
   - Add client -> server response event (e.g., `acp:elicitation_response`) supporting `submit`, `cancel`, and `dismiss` outcomes.
   - Handle timeout / disconnect / agent cancel (`acp:cancel` / `acp:stop`) so pending requests never leak or hang the session.

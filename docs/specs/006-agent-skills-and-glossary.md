@@ -4,7 +4,7 @@
 - **Issue:** #48
 - **Area:** `workflow` | `docs` | `agent`
 - **Depends on:** None (parallel workflow track)
-- **Blocks:** Enhances Spec 002 / #46 (reusable skill-based role presets) and Spec 003 / #49 (Any's planning/review discipline)
+- **Blocks:** None (soft synergy with Spec 002 / #46 skill-based role presets and Spec 003 / #49 planning/review discipline)
 
 ## 1. Problem & Goal
 

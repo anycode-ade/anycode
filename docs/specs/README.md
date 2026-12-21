@@ -28,7 +28,7 @@ flowchart LR
 |---|---|---|---|---|---|---|
 | [`001`](001-aera-idea-intake.md) | Regular idea intake from `vipmax/aera` | Approved | P1 | [#40](https://github.com/anycode-ade/anycode/issues/40) | — | Parallel workflow track; **human approval gate**; cursor `97a9b52` |
 | [`002`](002-agent-roles-and-presets.md) | Reusable agent roles & prompt presets | Approved | P1 | [#46](https://github.com/anycode-ade/anycode/issues/46) | soft: Spec `006` (`#48`) | Extends `agentTemplatesStore.ts`; foundation for SDD & Any |
-| [`003`](003-any-orchestrator-v0.md) | Any (`anygirl`) orchestrator v0 | Approved | P1 | [#49](https://github.com/anycode-ade/anycode/issues/49) | `#39`, Spec `002` (`#46`) | Curated built-in Any avatars + Anya persona preset + worker orchestration |
+| [`003`](003-any-orchestrator-v0.md) | Any (`anygirl`) orchestrator v0 | Approved | P1 | [#49](https://github.com/anycode-ade/anycode/issues/49) | `#39`, Spec `002` (`#46`); soft: Spec `006`, Worktree UI | Curated built-in Any avatars + Anya persona preset + worker orchestration |
 | [`004`](004-acp-v1-elicitation.md) | ACP v1 elicitation prompts & wizard UI | Approved | P2 | [#47](https://github.com/anycode-ade/anycode/issues/47) | soft: `#41` | Adapted from `vipmax/aera`; not yet in `acp.rs` |
 | [`005`](005-merge-conflict-resolver.md) | Basic inline merge conflict resolver | Approved | P2 | [#23](https://github.com/anycode-ade/anycode/issues/23) | — | Virtualized inline conflict actions in `anycode-editor` |
 | [`006`](006-agent-skills-and-glossary.md) | Curated agent skills, `GLOSSARY.md` & 2-axis review | Approved | P1 | [#48](https://github.com/anycode-ade/anycode/issues/48) | — | From `mattpocock/skills`; upgrades Pre-PR review & ticket/spec slicing |
@@ -55,7 +55,7 @@ flowchart LR
 - **P2 — Test isolation audit:** verify unit/integration tests never read or mutate real user DB/profile directories on disk (always temp dirs or in-memory SQLite).
 
 ### B. Additional `vipmax/aera`-derived Product Items (not yet covered by `#41`–`#45`)
-- **P1 — Git worktree creation & targeting UI:** expose worktree create/switch/target-session UI on top of existing `anycode-backend/src/git.rs` worktree helpers (soft prerequisite for smooth `Spec 003` Any workflows).
+- **P1 — Git worktree creation & targeting UI:** add backend worktree helpers in `anycode-backend/src/git.rs` (currently only branch operations and `has_worktree_changes` exist) and expose worktree create/switch/target-session UI (soft synergy with `Spec 003` Any workflows).
 - **P2 — Multibuffer thoughts & avatar context menu with timestamps:** complement `#42` (elapsed timers, rename, search, `Cmd+N`).
 - **P2 — Split diff view toggle (`unified` vs `split`):** add optional split diff mode in `anycode-editor` / multibuffer.
 - **P2 — Config/model popover search & scrolling:** improve usability when agents expose long model/config lists.

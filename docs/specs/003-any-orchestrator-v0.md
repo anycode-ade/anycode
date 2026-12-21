@@ -3,7 +3,7 @@
 - **Status:** Approved
 - **Issue:** #49
 - **Area:** `agent` | `ui` | `acp` | `backend`
-- **Depends on:** #39 (reliable Stop/Cancel), Spec 002 / #46 (Agent Roles & Presets)
+- **Depends on:** #39 (reliable Stop/Cancel), Spec 002 / #46 (Agent Roles & Presets) (soft synergy: Spec 006 / #48, Git worktree UI)
 - **Blocks:** None
 
 ## 1. Problem & Goal
