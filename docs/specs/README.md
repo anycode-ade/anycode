@@ -44,11 +44,11 @@ flowchart LR
 - **Panels & agent building blocks:** `ProjectsPanel`, `HistoryPanel`, `ChangesPanel`, `AcpQueue`, checkpoints (`acp_history.rs`), editor/multibuffer quoting (`selectionQuoteStore.ts`), quick prompt templates (`agentTemplatesStore.ts`), and profiles already exist.
 - **Remote daemon / SSH mode:** Active separately on `origin/anycode-remote`.
 
-## Open GitHub Issues (20 Open — No Spec Needed Unless Marked)
+## Open GitHub Issues (19 Open — No Spec Needed Unless Marked)
 
 - **P0:** `#39` `fix(acp): stop/cancel button does not actually stop the running agent` (migrated from deleted `docs/bugs.md`)
 - **P1:** `#5` (Match Case `Aa` toggle), `#11` (stale terminal UI after restart), `#40` (Spec 001), `#41` (Projects panel status polish), `#42` (Session UX: rename, search, `Cmd+N`, elapsed timers), `#46` (Spec 002), `#48` (Spec 006), `#49` (Spec 003), `#51` (Spec 007)
-- **P2:** `#17` (`Option+Arrow` in terminal), `#18` (panel context menu — re-verify after `e2fffe1`), `#19` (added files in Changes — re-verify), `#22` (auto-close terminal on exit), `#23` (Spec 005), `#43` (inline quoting in Markdown Preview & Global Search), `#44` (inline URI/markdown images & gallery viewer), `#45` (focus restore, `Cmd+Backspace`, UI scale settings), `#47` (Spec 004)
+- **P2:** `#17` (`Option+Arrow` in terminal), `#19` (added files in Changes — re-verify), `#22` (auto-close terminal on exit), `#23` (Spec 005), `#43` (inline quoting in Markdown Preview & Global Search), `#44` (inline URI/markdown images & gallery viewer), `#45` (focus restore, `Cmd+Backspace`, UI scale settings), `#47` (Spec 004)
 - **P3:** `#52` (Spec 008)
 
 ## Additional Backlog Candidates (Captured — Promote to Issues on Approval)
