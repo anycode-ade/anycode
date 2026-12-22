@@ -1,6 +1,6 @@
 # Spec 001: Regular Idea Intake from `vipmax/aera`
 
-- **Status:** Approved
+- **Status:** Implemented
 - **Issue:** #40
 - **Area:** `workflow` | `docs`
 - **Depends on:** None (parallel workflow track)
@@ -22,10 +22,10 @@ The goal is a simple, repeatable intake loop that reviews new `vipmax/aera` comm
 ## 3. Design & Contracts
 
 - **Cursor & Decision Log (`docs/aera-intake.md`):**
-  - Tracks one baseline commit SHA and date (initial baseline: `97a9b52`, `2026-12-21`).
+  - Tracks one baseline commit SHA and date (initial baseline `97a9b52`, advanced to `8768641` after full `b345bef` through `8768641` inclusive audit on `2026-12-22`).
   - Records a compact table of reviewed ideas with status: `Adopted (Issue/Spec #)`, `Later`, or `Rejected (reason)` so agents never re-propose rejected or already-shipped items.
 - **Intake Workflow (Manual / On-Demand Cadence):**
-  1. Fetch commits from `vipmax/aera` newer than the saved cursor via `gh api 'repos/vipmax/aera/commits?per_page=50'` (read-only).
+  1. Fetch commits from `vipmax/aera` newer than the saved cursor via `gh api "repos/vipmax/aera/compare/<cursor>...HEAD"` (read-only; fallback `gh api 'repos/vipmax/aera/commits?per_page=50'` if history is rebased/squashed).
   2. Keep only `feat`, `perf`, and high-signal `fix` commits; drop release bumps, CI/packaging tweaks, and GPUI-specific rendering fixes.
   3. Cross-check each remaining candidate against Anycode's current `main` (and active feature branches like `origin/anycode-remote`) to avoid duplicates.
   4. **Human approval gate:** Present a short ranked shortlist (`Direct Issue` vs `Spec Needed` vs `Skip`, with brief rationale and affected Anycode modules) to a human maintainer (`andreisfedotov` or `vipmax`). No Issue is created, no Spec is drafted, and no implementation begins until the maintainer approves each item (approve / defer to `Later` / reject).
@@ -44,16 +44,16 @@ Zero runtime impact on Anycode frontend, editor, or backend. Uses only read-only
 ## 5. Acceptance Criteria
 
 - [x] `docs/specs/001-aera-idea-intake.md` is reviewed and approved by a maintainer.
-- [ ] `docs/aera-intake.md` exists with baseline cursor `97a9b52` (`2026-12-21`) and initial triage entries linked to `#16`, `#41`, `#42`, `#43`, `#44`, and `#45`.
-- [ ] Documented filtering rules explicitly exclude GPUI-only changes, already-implemented features (`ProjectsPanel`, `HistoryPanel`, `AcpQueue`, checkpoints, templates, profiles), and active `anycode-remote` work.
-- [ ] Intake workflow enforces a human approval gate: candidates are handed to a maintainer with rationale, and only explicitly approved items become Issues/Specs.
-- [ ] Running the documented `gh api` command reproducibly lists commits after the saved cursor for the next triage pass.
+- [x] `docs/aera-intake.md` exists with saved cursor (`8768641`, `2026-12-21`) and initial triage entries linked to `#16`, `#41`–`#47`, `#51`, and `#53`–`#57`.
+- [x] Documented filtering rules explicitly exclude GPUI-only changes, already-implemented features (`ProjectsPanel`, `HistoryPanel`, `AcpQueue`, checkpoints, templates, profiles), and active `anycode-remote` work.
+- [x] Intake workflow enforces a human approval gate: candidates are handed to a maintainer with rationale, and only explicitly approved items become Issues/Specs.
+- [x] Running the documented `gh api` command reproducibly lists commits after the saved cursor for the next triage pass.
 
 ## 6. Verification Plan
 
-- [ ] Verify `docs/aera-intake.md` links match real GitHub Issue numbers and `vipmax/aera` commit SHAs.
-- [ ] Run the documented `gh api` command once against `vipmax/aera` and confirm it succeeds read-only.
-- [ ] Pre-PR review check for scope, clarity, and public English.
+- [x] Verify `docs/aera-intake.md` links match real GitHub Issue numbers and `vipmax/aera` commit SHAs.
+- [x] Run the documented `gh api` command once against `vipmax/aera` and confirm it succeeds read-only.
+- [x] Pre-PR review check for scope, clarity, and public English.
 
 ## 7. X Launch Notes (Optional)
 

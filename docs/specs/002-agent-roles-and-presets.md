@@ -26,15 +26,18 @@ In a spec-driven workflow, both humans and the future `Any` orchestrator need re
     - `Spec Drafter` — reads relevant modules and drafts `docs/specs/NNN-slug.md` without editing code.
     - `Implementer` — executes strictly against an approved spec/Issue and runs verification checks.
     - `Pre-PR Reviewer` — clean-context diff review against spec/Issue, edge cases, perf, and public English.
-  - Selecting a role when launching or starting a session applies its system instruction prefix/preset and optional default `agent_id`, `model`, and `reasoning` settings.
+  - Selecting a role when launching or starting a session applies its system instruction preset (using its `promptMode`: `append` to base/global instructions or `override` them, matching `vipmax/aera`'s `crates/aera-agent-chat/src/roles.rs` model) and optional default `agent_id`, `model`, and `reasoning` settings.
   - Keep existing prompt templates for one-click follow-up messages inside an active chat.
 - **Data Model / Interfaces:**
   ```ts
+  export type AgentPromptMode = 'append' | 'override';
+
   export interface AgentRole {
     id: string;
     name: string;
     description?: string;
     instructions: string;
+    promptMode: AgentPromptMode;
     defaultAgentId?: string;
     defaultModel?: string;
     defaultReasoning?: string;
@@ -57,7 +60,7 @@ Negligible impact: small JSON list loaded once on startup and applied only when 
 
 ## 5. Acceptance Criteria
 
-- [ ] Users can create, edit, duplicate, reorder, and delete custom roles.
+- [ ] Users can create, edit, duplicate, reorder, and delete custom roles, including `append` vs `override` prompt mode.
 - [ ] Built-in SDD roles (`Spec Drafter`, `Implementer`, `Pre-PR Reviewer`) are available out of the box and can be reset to defaults.
 - [ ] Launching a session with a role applies its instruction preset and default model/reasoning options cleanly without breaking manual overrides.
 - [ ] Existing prompt templates continue working unchanged.

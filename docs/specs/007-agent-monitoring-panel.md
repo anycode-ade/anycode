@@ -9,10 +9,10 @@
 ## 1. Problem & Goal
 
 Today, Anycode already renders `isWorking` (`isProcessing`) and `isLoading` (`isStarting`) on agent tabs in `ToolbarTab.tsx`, and renders `isWorking` plus `hasUnread` (`unreadCount` + unread dot) on `AcpOpenedAgentCard.tsx` inside `ProjectsPanel` and `AcpEmptyPane`. However:
-1. `ToolbarTab` does not indicate `hasUnread` (an agent finished while unfocused) or `needsAttention` (e.g., `authRequired`, `startError`, or future Spec 004 elicitation).
+1. `ToolbarTab` and the `Agent` panel header tab in `Layout.tsx` do not indicate `hasUnread` (an agent finished while unfocused) or `needsAttention` (e.g., `authRequired`, `startError`, or future Spec 004 elicitation), and unfocused browser tabs give no quiet completion cue.
 2. Users running multiple parallel ACP agents have no dedicated, compact side panel they can keep open beside the editor to see all active sessions across projects sorted by urgency.
 
-This spec adds a compact, dockable **Agent Monitoring Panel** and completes the attention indicators on `ToolbarTab` and `AcpOpenedAgentCard`.
+This spec adds a compact, dockable **Agent Monitoring Panel**, completes the attention indicators on `ToolbarTab`, `Layout.tsx` (`Agent` panel header tab), and `AcpOpenedAgentCard`, and adds a quiet unfocused browser-tab badge (`document.title` + favicon).
 
 ## 2. Non-Goals
 
@@ -20,6 +20,7 @@ This spec adds a compact, dockable **Agent Monitoring Panel** and completes the 
 - Parent/child worker nesting (belongs to `Spec 003` once orchestrator child sessions exist).
 - Terminal OSC 7501 parsing or tracking non-ACP CLI processes in terminals.
 - Interactive ACP tool-approval UI (note: `anycode-backend/src/acp.rs` currently auto-approves `request_permission`; `needs_attention` uses real current states today and provides the slot for `Spec 004` Elicitation or future interactive approvals).
+- Audio alerts, OS desktop notifications, or Tauri dock bounce (quiet visual indicators only).
 - Replacing `ProjectsPanel` or changing `localStorage` persistence for `acpReadMessageCounts`.
 
 ## 3. Design & Contracts
@@ -36,8 +37,10 @@ This spec adds a compact, dockable **Agent Monitoring Panel** and completes the 
     - Each row shows agent avatar, session/agent name, project label, attention indicator, and unread count (or elapsed time once `#42` lands).
     - Clicking a row calls the existing `agentPanes.selectFromToolbar(agentId)` (and focuses the `agent` panel via `layout.requestPanelFocus('agent')` if unfocused) to switch to that session in the existing `agent` panel (no new floating overlay).
     - Quick row actions: mark read, stop/cancel (using `#39` semantics), close session.
-  - **Tab & Card Indicators:**
+  - **Tab, Panel Header & Browser-Tab Indicators:**
     - Extend `ToolbarTab` (`variant="agent"`) with `hasUnread?: boolean` and `needsAttention?: boolean` visual states alongside existing `isWorking` and `isLoading`.
+    - Highlight the `Agent` panel header tab in `Layout.tsx` (dot/accent tint) whenever any open session has `needs_attention` or `done_unread`, so users notice updates even when another panel is active in the same Dockview group.
+    - When `document.hidden` is true and at least one session is `needs_attention` or `done_unread`, show a quiet unfocused browser-tab cue via `document.title` prefix (e.g. `(2) Anycode`) and favicon dot, clearing automatically on focus/read (no audio or notification permissions required).
     - Mirror `needsAttention` visually on `AcpOpenedAgentCard`.
 - **TypeScript Interface:**
   ```ts
@@ -70,7 +73,8 @@ This spec adds a compact, dockable **Agent Monitoring Panel** and completes the 
 - [ ] Users can open and dock the compact Agent Monitoring Panel alongside the editor/agent panels.
 - [ ] Active ACP sessions sort reliably by `needs_attention` → `done_unread` → `working` → `idle`.
 - [ ] Clicking a session in the monitoring panel activates/focuses it via existing `agentPanes.selectFromToolbar` without spawning floating overlays.
-- [ ] `ToolbarTab` displays distinct visual states for `working`, `done_unread` (`hasUnread`), and `needs_attention` (`authRequired` / `startError`).
+- [ ] `ToolbarTab` and the `Agent` panel header tab in `Layout.tsx` display distinct visual states for `working`, `done_unread` (`hasUnread`), and `needs_attention` (`authRequired` / `startError`).
+- [ ] When the browser tab is unfocused and `needs_attention` / `done_unread` sessions exist, `document.title` and favicon show a quiet badge that clears once viewed (zero audio).
 - [ ] Unit tests cover all `AgentAttentionState` transitions and tie-breaking.
 
 ## 6. Verification Plan
