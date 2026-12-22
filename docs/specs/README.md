@@ -17,10 +17,12 @@ flowchart LR
   S001["Spec 001: aera Idea Intake (P1, #40)"]
   S005["Spec 005: Merge Conflict Resolver (P2, #23)"]
   CI["CI & Engineering Guardrails (P1)"]
+  S007["Spec 007: Agent Monitoring Panel (P1, #51)"] --> S008["Spec 008: Mobile Web / PWA Mode (P3, #52)"]
+  S004 -.-> S007
 ```
 
 - Solid arrows (`-->`) are hard prerequisites; dashed arrows (`-.->`) are soft synergies/integrations.
-- `Spec 001`, `Spec 002`, `Spec 005`, `Spec 006`, `#39`, `#5`, and `#11` can proceed independently in parallel.
+- `Spec 001`, `Spec 002`, `Spec 005`, `Spec 006`, `Spec 007`, `#39`, `#5`, and `#11` can proceed independently in parallel.
 
 ## Specs (Approved)
 
@@ -32,6 +34,8 @@ flowchart LR
 | [`004`](004-acp-v1-elicitation.md) | ACP v1 elicitation prompts & wizard UI | Approved | P2 | [#47](https://github.com/anycode-ade/anycode/issues/47) | soft: `#41` | Adapted from `vipmax/aera`; not yet in `acp.rs` |
 | [`005`](005-merge-conflict-resolver.md) | Basic inline merge conflict resolver | Approved | P2 | [#23](https://github.com/anycode-ade/anycode/issues/23) | — | Virtualized inline conflict actions in `anycode-editor` |
 | [`006`](006-agent-skills-and-glossary.md) | Curated agent skills, `GLOSSARY.md` & 2-axis review | Approved | P1 | [#48](https://github.com/anycode-ade/anycode/issues/48) | — | From `mattpocock/skills`; upgrades Pre-PR review & ticket/spec slicing |
+| [`007`](007-agent-monitoring-panel.md) | Agent Monitoring Panel & tab attention indicators | Approved | P1 | [#51](https://github.com/anycode-ade/anycode/issues/51) | soft: `#41`, `#42`, Spec `004` | Compact dockable ACP monitor + `hasUnread`/`needsAttention` on `ToolbarTab`; no Peek in v1 |
+| [`008`](008-mobile-pwa-mode.md) | Mobile Web / PWA mode | Approved | P3 | [#52](https://github.com/anycode-ade/anycode/issues/52) | Spec `007` (`#51`) | Responsive lazy-loaded PWA for ACP sessions & diff review over existing `--token` (independent of `Any`) |
 
 ## Verified Existing Items (Do Not Re-Spec)
 
@@ -40,11 +44,12 @@ flowchart LR
 - **Panels & agent building blocks:** `ProjectsPanel`, `HistoryPanel`, `ChangesPanel`, `AcpQueue`, checkpoints (`acp_history.rs`), editor/multibuffer quoting (`selectionQuoteStore.ts`), quick prompt templates (`agentTemplatesStore.ts`), and profiles already exist.
 - **Remote daemon / SSH mode:** Active separately on `origin/anycode-remote`.
 
-## Open GitHub Issues (18 Open — No Spec Needed Unless Marked)
+## Open GitHub Issues (20 Open — No Spec Needed Unless Marked)
 
 - **P0:** `#39` `fix(acp): stop/cancel button does not actually stop the running agent` (migrated from deleted `docs/bugs.md`)
-- **P1:** `#5` (Match Case `Aa` toggle), `#11` (stale terminal UI after restart), `#40` (Spec 001), `#41` (Projects panel status polish), `#42` (Session UX: rename, search, `Cmd+N`, elapsed timers), `#46` (Spec 002), `#48` (Spec 006), `#49` (Spec 003)
+- **P1:** `#5` (Match Case `Aa` toggle), `#11` (stale terminal UI after restart), `#40` (Spec 001), `#41` (Projects panel status polish), `#42` (Session UX: rename, search, `Cmd+N`, elapsed timers), `#46` (Spec 002), `#48` (Spec 006), `#49` (Spec 003), `#51` (Spec 007)
 - **P2:** `#17` (`Option+Arrow` in terminal), `#18` (panel context menu — re-verify after `e2fffe1`), `#19` (added files in Changes — re-verify), `#22` (auto-close terminal on exit), `#23` (Spec 005), `#43` (inline quoting in Markdown Preview & Global Search), `#44` (inline URI/markdown images & gallery viewer), `#45` (focus restore, `Cmd+Backspace`, UI scale settings), `#47` (Spec 004)
+- **P3:** `#52` (Spec 008)
 
 ## Additional Backlog Candidates (Captured — Promote to Issues on Approval)
 

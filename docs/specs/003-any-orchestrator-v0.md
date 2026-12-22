@@ -35,6 +35,7 @@ The user talks to Any and makes key decisions; Any breaks down tasks, dispatches
     2. Any proposes a short plan / task split and asks for confirmation before spawning work.
     3. Any starts or reuses one or more worker ACP sessions (optionally scoped to a role from Spec 002 and/or a git worktree).
     4. Any surfaces concise status updates and links directly to each worker's session and diff review.
+    5. **Draft-safe worker reporting (`draft_wait`):** when a background worker finishes and delivers a report into an active session while the human is actively typing an unsent prompt draft, hold automatic insertion (or surface a non-blocking banner) instead of overwriting or prematurely submitting the draft.
   - Any never commits/merges to `main` or bypasses human sign-off.
 - **Protocol / API:**
   - Build on existing Socket.IO namespaces (`acp:*`) and `AgentSession` props in `anycode-agent`.
