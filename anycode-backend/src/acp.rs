@@ -16,7 +16,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{self, AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -152,6 +152,7 @@ struct AcpClientImpl {
     agent_id: String,
     message_sender: broadcast::Sender<AcpMessage>,
     history: Arc<tokio::sync::Mutex<Vec<AcpMessage>>>,
+    suppress_session_updates: Arc<AtomicBool>,
     project_root: PathBuf,
     /// Channel to send file operations to the ACP filesystem background task
     fs_sender: Option<mpsc::Sender<AcpFsCommand>>,
@@ -366,6 +367,9 @@ impl AcpClientImpl {
     }
 
     async fn session_notification(&self, args: acp::SessionNotification) -> acp::Result<()> {
+        if self.suppress_session_updates.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         let session_id = args.session_id.to_string();
         info!(
             "session_notification received for agent {} (session {}): {:?}",
@@ -766,6 +770,7 @@ pub struct AcpAgent {
     connection: Option<ConnectionTo<agent_client_protocol::Agent>>,
     session_id: Option<acp::SessionId>,
     launch_config: Option<AgentLaunchConfig>,
+    run_generation: Arc<AtomicU64>,
     ready: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     is_processing: Arc<AtomicBool>,
@@ -816,6 +821,7 @@ impl AcpAgent {
             connection: None,
             session_id: None,
             launch_config: None,
+            run_generation: Arc::new(AtomicU64::new(0)),
             ready: Arc::new(AtomicBool::new(false)),
             alive: Arc::new(AtomicBool::new(false)),
             is_processing: Arc::new(AtomicBool::new(false)),
@@ -879,11 +885,27 @@ impl AcpAgent {
         env: Option<HashMap<String, String>>,
         resume_session_id: Option<String>,
     ) -> Result<AcpStartOutcome> {
+        self.start_internal(cmd, args, env, resume_session_id, false)
+            .await
+    }
+
+    async fn start_internal(
+        &mut self,
+        cmd: &str,
+        args: &[String],
+        env: Option<HashMap<String, String>>,
+        resume_session_id: Option<String>,
+        is_restart: bool,
+    ) -> Result<AcpStartOutcome> {
         self.launch_config = Some(AgentLaunchConfig {
             cmd: cmd.to_string(),
             args: args.to_vec(),
             env: env.clone(),
         });
+
+        // Monotonic run generation prevents an unwinding previous run from clobbering
+        // state or terminals belonging to a newer run.
+        let generation = self.run_generation.fetch_add(1, Ordering::SeqCst) + 1;
 
         // Reuse existing message_sender across restarts so subscribed sockets stay connected.
         let history_tx = self
@@ -920,7 +942,12 @@ impl AcpAgent {
         let child_pid = child.id();
         self.alive.store(true, Ordering::SeqCst);
 
+        // When restarting a session that already has history in memory, suppress replay
+        // notifications during session/load so conversation messages are not duplicated.
+        let suppress_replay = is_restart && !self.history.lock().await.is_empty();
+
         // Setup connection and run in LocalSet
+        let run_generation_clone = self.run_generation.clone();
         let ready_clone = self.ready.clone();
         let alive_clone = self.alive.clone();
         let is_processing_clone = self.is_processing.clone();
@@ -946,11 +973,14 @@ impl AcpAgent {
                     .run_until(async move {
                         Self::run_agent(
                             agent_id_clone,
+                            generation,
+                            run_generation_clone,
                             ready_clone,
                             alive_clone,
                             is_processing_clone,
                             processing_tx_clone,
                             history_clone,
+                            suppress_replay,
                             history_manager_clone,
                             queue_clone,
                             queue_notify_clone,
@@ -1011,17 +1041,29 @@ impl AcpAgent {
                 Ok(AcpStartOutcome::AuthRequired { auth_methods })
             }
             Ok(Ok(Err(e))) => {
-                self.stop().await;
+                if is_restart {
+                    self.stop_process_only().await;
+                } else {
+                    self.stop().await;
+                }
                 Err(e)
             }
             Ok(Err(_)) => {
-                self.stop().await;
+                if is_restart {
+                    self.stop_process_only().await;
+                } else {
+                    self.stop().await;
+                }
                 Err(anyhow!(
                     "ACP agent initialization channel closed before initialization"
                 ))
             }
             Err(_) => {
-                self.stop().await;
+                if is_restart {
+                    self.stop_process_only().await;
+                } else {
+                    self.stop().await;
+                }
                 Err(anyhow!(
                     "Timed out while waiting for ACP session initialization"
                 ))
@@ -1101,11 +1143,14 @@ impl AcpAgent {
 
     async fn run_agent(
         agent_id: String,
+        generation: u64,
+        run_generation: Arc<AtomicU64>,
         ready: Arc<AtomicBool>,
         alive: Arc<AtomicBool>,
         is_processing: Arc<AtomicBool>,
         processing_tx: Arc<watch::Sender<bool>>,
         history: Arc<tokio::sync::Mutex<Vec<AcpMessage>>>,
+        suppress_replay: bool,
         history_manager: Arc<RwLock<AcpHistoryManager>>,
         queue: Arc<tokio::sync::Mutex<Vec<AcpQueuedMessage>>>,
         queue_notify: Arc<Notify>,
@@ -1128,12 +1173,14 @@ impl AcpAgent {
     ) {
         // Clone history before moving client_impl
         let history_for_prompt = history.clone();
+        let suppress_session_updates = Arc::new(AtomicBool::new(suppress_replay));
 
         // Create client implementation
         let client_impl = Arc::new(AcpClientImpl {
             agent_id: agent_id.clone(),
             message_sender: message_sender.clone(),
             history,
+            suppress_session_updates: suppress_session_updates.clone(),
             project_root: project_root.clone(),
             fs_sender: Some(fs_sender),
             acp_db,
@@ -1162,10 +1209,12 @@ impl AcpAgent {
         let agent_id_for_conn = agent_id.clone();
         let agent_id_for_error = agent_id.clone();
         let ready_for_conn = ready.clone();
+        let alive_for_conn = alive.clone();
         let is_processing_for_conn = is_processing.clone();
         let processing_tx_for_conn = processing_tx.clone();
         let message_sender_for_exit = message_sender.clone();
         let terminal_manager_for_exit = terminal_manager.clone();
+        let suppress_updates_for_conn = suppress_session_updates.clone();
         let run_result = Client
             .builder()
             .name(format!("anycode-{}", agent_id))
@@ -1328,6 +1377,7 @@ impl AcpAgent {
                     }
                 };
 
+                suppress_updates_for_conn.store(false, Ordering::SeqCst);
                 ready_for_conn.store(true, Ordering::SeqCst);
 
                 Self::emit_session_config_messages(
@@ -1341,6 +1391,8 @@ impl AcpAgent {
                 Self::run_prompt_loop(
                     &conn,
                     &agent_id,
+                    &ready_for_conn,
+                    &alive_for_conn,
                     &is_processing_for_conn,
                     &processing_tx_for_conn,
                     &message_sender,
@@ -1368,14 +1420,16 @@ impl AcpAgent {
                 agent_id_for_error, e
             );
         }
-        terminal_manager_for_exit.kill_all().await;
-        ready.store(false, Ordering::SeqCst);
-        alive.store(false, Ordering::SeqCst);
-        let was_processing = set_processing_state(&is_processing, &processing_tx, false);
-        if was_processing {
-            let _ = message_sender_for_exit.send(AcpMessage::PromptState(AcpPromptState {
-                is_processing: false,
-            }));
+        if run_generation.load(Ordering::SeqCst) == generation {
+            terminal_manager_for_exit.kill_all().await;
+            ready.store(false, Ordering::SeqCst);
+            alive.store(false, Ordering::SeqCst);
+            let was_processing = set_processing_state(&is_processing, &processing_tx, false);
+            if was_processing {
+                let _ = message_sender_for_exit.send(AcpMessage::PromptState(AcpPromptState {
+                    is_processing: false,
+                }));
+            }
         }
     }
 
@@ -1726,6 +1780,8 @@ impl AcpAgent {
     async fn run_prompt_loop(
         conn: &ConnectionTo<agent_client_protocol::Agent>,
         agent_id: &str,
+        ready: &AtomicBool,
+        alive: &AtomicBool,
         is_processing: &AtomicBool,
         processing_tx: &watch::Sender<bool>,
         message_sender: &broadcast::Sender<AcpMessage>,
@@ -1839,6 +1895,10 @@ impl AcpAgent {
                 .await;
 
                 if outcome == PromptTurnOutcome::ForceTerminated {
+                    // Mark ready/alive false BEFORE notifying CancelPromptWaiter so an immediate
+                    // follow-up prompt knows it must restart the terminated agent process.
+                    ready.store(false, Ordering::SeqCst);
+                    alive.store(false, Ordering::SeqCst);
                     set_processing_state(is_processing, processing_tx, false);
                     let _ = message_sender.send(AcpMessage::PromptState(AcpPromptState {
                         is_processing: false,
@@ -2274,6 +2334,9 @@ impl AcpAgent {
     }
 
     async fn stop_process_only(&mut self) {
+        // Advance generation first so an unwinding previous run cannot touch state
+        // owned by any subsequent restart.
+        self.run_generation.fetch_add(1, Ordering::SeqCst);
         self.ready.store(false, Ordering::SeqCst);
         self.alive.store(false, Ordering::SeqCst);
         set_processing_state(&self.is_processing, &self.processing_tx, false);
@@ -2289,7 +2352,9 @@ impl AcpAgent {
             let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
         }
         if let Some(handle) = self.io_handle.take() {
-            handle.abort();
+            // Once the child process is killed, its stdio pipes close and run_agent unwinds.
+            // Wait briefly for clean teardown before detaching.
+            let _ = tokio::time::timeout(Duration::from_secs(1), handle).await;
         }
         self.connection = None;
         self.config_sender = None;
@@ -2317,7 +2382,9 @@ impl AcpAgent {
         );
         self.stop_process_only().await;
         let resume_id = self.session_id.as_ref().map(|s| s.to_string());
-        let outcome = self.start(&cfg.cmd, &cfg.args, cfg.env, resume_id).await?;
+        let outcome = self
+            .start_internal(&cfg.cmd, &cfg.args, cfg.env, resume_id, true)
+            .await?;
         if let AcpStartOutcome::AuthRequired { .. } = outcome {
             return Err(anyhow!(
                 "Agent {} requires authentication before restarting",
@@ -2561,8 +2628,9 @@ impl AcpAgent {
         let cancel_sender = self.cancel_sender.lock().await.clone();
 
         match cancel_sender {
-            Some(cancel_tx) => {
-                if let Err(err) = cancel_tx.send(()).await {
+            Some(cancel_tx) => match cancel_tx.try_send(()) {
+                Ok(()) | Err(mpsc::error::TrySendError::Full(())) => {}
+                Err(mpsc::error::TrySendError::Closed(())) => {
                     if !self.is_processing() || !self.is_alive() {
                         set_processing_state(&self.is_processing, &self.processing_tx, false);
                         if let Some(sender) = &self.message_sender {
@@ -2571,10 +2639,10 @@ impl AcpAgent {
                             }));
                         }
                     } else {
-                        return Err(anyhow!("Cancel channel closed: {}", err));
+                        return Err(anyhow!("Cancel channel closed"));
                     }
                 }
-            }
+            },
             None => {
                 if self.is_processing() {
                     return Err(anyhow!("Cancel sender not initialized"));
@@ -3123,10 +3191,19 @@ for raw_line in sys.stdin:
         assert!(!agent.is_processing(), "agent must be idle once cancel waiter resolves");
         assert!(agent.is_alive(), "cooperative cancel must keep the agent session alive");
 
-        let log = std::fs::read_to_string(&log_path).unwrap();
-        assert!(log.contains("session/cancel"), "agent should receive session/cancel");
-        assert!(log.contains("$/cancel_request"), "agent should receive $/cancel_request");
-        assert!(log.contains("prompt_cancelled"), "agent should finish cancelled turn");
+        assert!(
+            wait_for_condition(std::time::Duration::from_secs(2), || {
+                std::fs::read_to_string(&log_path)
+                    .map(|s| {
+                        s.contains("session/cancel")
+                            && s.contains("$/cancel_request")
+                            && s.contains("prompt_cancelled")
+                    })
+                    .unwrap_or(false)
+            })
+            .await,
+            "agent should receive both session/cancel and $/cancel_request and finish cancelled turn"
+        );
 
         // Follow-up prompt on the same live session should still succeed.
         agent.send_prompt("quick".to_string(), vec![]).await.unwrap();
@@ -3187,8 +3264,8 @@ for raw_line in sys.stdin:
 
         assert!(!agent.is_processing(), "agent must report not processing after force cancel");
         assert!(
-            wait_for_condition(std::time::Duration::from_secs(2), || !agent.is_alive()).await,
-            "unresponsive agent process must be terminated"
+            !agent.is_alive(),
+            "unresponsive agent process must already be marked dead when cancel waiter resolves"
         );
 
         let count_after_cancel = std::fs::read_to_string(&heartbeat_path)
@@ -3271,7 +3348,12 @@ for raw_line in sys.stdin:
         assert!(agent.is_alive(), "agent should remain alive after clean terminal cancel");
 
         let log = std::fs::read_to_string(&log_path).unwrap();
-        assert!(log.contains("terminal_exited"), "terminal/wait_for_exit must return exit status");
+        assert!(
+            log.contains("terminal_exited")
+                && (log.contains("\"exitCode\"") || log.contains("\"signal\"")),
+            "terminal/wait_for_exit must return a non-null exit status, got log:\n{}",
+            log
+        );
 
         agent.stop().await;
     }

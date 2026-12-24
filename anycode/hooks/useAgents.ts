@@ -360,6 +360,12 @@ export const useAgents = ({
 
     useEffect(() => { acpSessionsRef.current = acpSessions; }, [acpSessions]);
 
+    useEffect(() => {
+        if (!isConnected) {
+            cancellingAgentIdsRef.current.clear();
+        }
+    }, [isConnected]);
+
     // Synchronize agents with backend on connect and listen for remote updates
     useEffect(() => {
         const socket = wsRef.current;
@@ -490,6 +496,7 @@ export const useAgents = ({
             for (const [agentId, session] of next) {
                 if (session.projectId === projectId) {
                     closedAgentIdsRef.current.add(agentId);
+                    cancellingAgentIdsRef.current.delete(agentId);
                     next.delete(agentId);
                 }
             }
@@ -983,6 +990,7 @@ export const useAgents = ({
 
     const reconnectToAcpAgents = useCallback(() => {
         if (!wsRef.current || !isConnected) return;
+        cancellingAgentIdsRef.current.clear();
 
         wsRef.current.emit('acp:reconnect', {}, (response: any) => {
             if (!response.success) return;
@@ -1032,7 +1040,7 @@ export const useAgents = ({
 
                 newSessions.forEach((session, agentId) => {
                     if (!activeAgents.find((a: any) => a.id === agentId)) {
-                        newSessions.set(agentId, { ...session, isActive: false });
+                        newSessions.set(agentId, { ...session, isActive: false, isProcessing: false });
                     }
                 });
 
@@ -1416,6 +1424,7 @@ export const useAgents = ({
 
     const stopAgent = useCallback((agentId: string) => {
         if (!wsRef.current || !isConnected) return;
+        cancellingAgentIdsRef.current.delete(agentId);
 
         wsRef.current.emit('acp:stop', { agent_id: agentId }, (response: any) => {
             if (!response?.success) {

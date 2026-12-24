@@ -256,13 +256,19 @@ impl AcpTerminalManager {
     ) -> acp::Result<acp::WaitForTerminalExitResponse> {
         let instance = self.get_terminal(&args.terminal_id).await?;
         loop {
+            // Register the waiter BEFORE checking exit_status so a concurrent notify_waiters()
+            // cannot be missed between dropping the lock and awaiting.
+            let notified = instance.exit_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
             {
                 let state = instance.output.lock().await;
                 if let Some(ref es) = state.exit_status {
                     return Ok(acp::WaitForTerminalExitResponse::new(es.clone()));
                 }
             }
-            instance.exit_notify.notified().await;
+            notified.await;
         }
     }
 
@@ -332,12 +338,14 @@ pub(crate) async fn kill_process_tree(child: &mut tokio::process::Child, pid: Op
         if let Some(pid) = pid {
             let mut cmd = tokio::process::Command::new("taskkill");
             cmd.creation_flags(0x0800_0000);
-            let _ = cmd
-                .args(["/F", "/T", "/PID", &pid.to_string()])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .await;
+            let _ = tokio::time::timeout(
+                tokio::time::Duration::from_secs(2),
+                cmd.args(["/F", "/T", "/PID", &pid.to_string()])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status(),
+            )
+            .await;
         }
         let _ = child.kill().await;
     }
