@@ -84,6 +84,8 @@ impl AcpTerminalManager {
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
         cmd.kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
 
         let mut child = cmd.spawn().map_err(|e| {
             debug!("Failed to spawn command '{}': {}", args.command, e);
@@ -104,7 +106,7 @@ impl AcpTerminalManager {
         let exit_notify = Arc::new(Notify::new());
         let (kill_tx, mut kill_rx) = mpsc::channel::<()>(1);
 
-        let stdout_handle = tokio::spawn({
+        let mut stdout_handle = tokio::spawn({
             let output_state = output_state.clone();
             async move {
                 if let Some(mut stdout) = stdout {
@@ -125,7 +127,7 @@ impl AcpTerminalManager {
             }
         });
 
-        let stderr_handle = tokio::spawn({
+        let mut stderr_handle = tokio::spawn({
             let output_state = output_state.clone();
             async move {
                 if let Some(mut stderr) = stderr {
@@ -179,10 +181,30 @@ impl AcpTerminalManager {
                 }
                 _ = kill_rx.recv() => {
                     info!("Killing terminal process pid {:?}", pid);
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    let _ = stdout_handle.await;
-                    let _ = stderr_handle.await;
+                    kill_process_tree(&mut child, pid).await;
+                    let _ = tokio::time::timeout(
+                        tokio::time::Duration::from_millis(500),
+                        child.wait(),
+                    )
+                    .await;
+                    if tokio::time::timeout(
+                        tokio::time::Duration::from_millis(200),
+                        &mut stdout_handle,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        stdout_handle.abort();
+                    }
+                    if tokio::time::timeout(
+                        tokio::time::Duration::from_millis(200),
+                        &mut stderr_handle,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        stderr_handle.abort();
+                    }
 
                     let es = acp::TerminalExitStatus::new()
                         .exit_code(Some(137u32))
@@ -294,6 +316,33 @@ impl AcpTerminalManager {
     }
 }
 
+pub(crate) async fn kill_process_tree(child: &mut tokio::process::Child, pid: Option<u32>) {
+    #[cfg(unix)]
+    {
+        if let Some(pid) = pid.and_then(|p| i32::try_from(p).ok()).filter(|&p| p > 0) {
+            // The child was spawned as the leader of its own process group (process_group(0)),
+            // so signaling -pid terminates the shell and all descendant processes.
+            let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
+        }
+        let _ = child.kill().await;
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(pid) = pid {
+            let mut cmd = tokio::process::Command::new("taskkill");
+            cmd.creation_flags(0x0800_0000);
+            let _ = cmd
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await;
+        }
+        let _ = child.kill().await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,5 +420,51 @@ mod tests {
             .unwrap();
 
         assert!(wait_resp.exit_status.signal.is_some() || wait_resp.exit_status.exit_code == Some(137));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_terminal_kill_terminates_child_process_tree() {
+        let manager = AcpTerminalManager::new();
+        let session_id = acp::SessionId::new("test-session-kill-tree");
+        let project_root = std::env::temp_dir();
+
+        // Spawn a shell that launches a long-lived child inheriting stdout/stderr.
+        // Without process-group kill and bounded pipe teardown, wait_for_terminal_exit would hang for 30s.
+        let req = acp::CreateTerminalRequest::new(session_id.clone(), "sh".to_string())
+            .args(vec!["-c".to_string(), "sleep 30 & wait".to_string()]);
+
+        let resp = manager.create_terminal(req, &project_root).await.unwrap();
+        let term_id = resp.terminal_id;
+
+        tokio::time::sleep(tokio::time::Duration::from_millis(80)).await;
+
+        let wait_manager = manager.clone();
+        let wait_session = session_id.clone();
+        let wait_term = term_id.clone();
+        let wait_task = tokio::spawn(async move {
+            wait_manager
+                .wait_for_terminal_exit(acp::WaitForTerminalExitRequest::new(
+                    wait_session,
+                    wait_term,
+                ))
+                .await
+        });
+
+        tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+        manager.kill_all_for_session(session_id.0.as_ref()).await;
+
+        let wait_resp = tokio::time::timeout(
+            tokio::time::Duration::from_secs(2),
+            wait_task,
+        )
+        .await
+        .expect("wait_for_terminal_exit must unblock promptly when session terminals are killed")
+        .unwrap()
+        .unwrap();
+
+        assert!(
+            wait_resp.exit_status.signal.is_some() || wait_resp.exit_status.exit_code == Some(137)
+        );
     }
 }

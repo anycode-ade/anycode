@@ -599,12 +599,22 @@ pub async fn handle_acp_cancel(
     info!("handle_acp_cancel {:?}", request);
     let AcpCancelRequest { agent_id } = request;
 
-    let acp_manager = state.acp_manager.lock().await;
-    match acp_manager.cancel_prompt(&agent_id).await {
-        Ok(_) => {
-            info!("ACP prompt cancelled for agent {}", agent_id);
-            ack.send(&json!({ "success": true })).ok();
-        }
+    let cancel_waiter = {
+        let acp_manager = state.acp_manager.lock().await;
+        acp_manager.cancel_prompt(&agent_id).await
+    };
+
+    match cancel_waiter {
+        Ok(waiter) => match waiter.wait().await {
+            Ok(()) => {
+                info!("ACP prompt cancelled for agent {}", agent_id);
+                ack.send(&json!({ "success": true })).ok();
+            }
+            Err(e) => {
+                error!("ACP cancel wait failed for agent {}: {}", agent_id, e);
+                error_ack!(ack, &agent_id, "Cancel failed: {}", e);
+            }
+        },
         Err(e) => {
             error!("ACP cancel failed for agent {}: {}", agent_id, e);
             error_ack!(ack, &agent_id, "Cancel failed: {}", e);
@@ -900,7 +910,7 @@ pub async fn handle_acp_queue_send_now(
 ) {
     info!("handle_acp_queue_send_now {:?}", request);
     let AcpQueueSendNowRequest { agent_id, item_id } = request;
-    let acp_manager = state.acp_manager.lock().await;
+    let mut acp_manager = state.acp_manager.lock().await;
     let success = acp_manager
         .send_agent_queued_prompt_now(&agent_id, &item_id)
         .await;
