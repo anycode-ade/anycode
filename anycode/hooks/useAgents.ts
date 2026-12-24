@@ -322,6 +322,23 @@ export const mergeServerAndOptimisticQueue = (
     return [...incomingQueue, ...remainingOptimistic];
 };
 
+export const markUnfinishedToolCallsCanceled = (messages: AcpMessage[]): AcpMessage[] => {
+    // A finished call gets a tool_result; its tool_call status stays in_progress/pending.
+    // Only calls without a result were actually cut off when the turn ended.
+    const completedToolIds = new Set(
+        messages.flatMap((msg) => (msg.role === 'tool_result' ? [msg.id] : [])),
+    );
+    return messages.map((msg) => {
+        if (msg.role === 'tool_call' && !completedToolIds.has(msg.id)) {
+            const tc = msg as AcpToolCallMessage;
+            if (!tc.status || tc.status === 'in_progress' || tc.status === 'pending') {
+                return { ...tc, status: 'canceled' as const };
+            }
+        }
+        return msg;
+    });
+};
+
 export const useAgents = ({
     wsRef,
     isConnected,
@@ -337,10 +354,17 @@ export const useAgents = ({
     const agentCounterRef = useRef<Map<string, number>>(new Map());
     const acpSessionsRef = useRef<Map<string, AcpSession>>(new Map());
     const closedAgentIdsRef = useRef<Set<string>>(new Set());
+    const cancellingAgentIdsRef = useRef<Set<string>>(new Set());
     const pendingEventsRef = useRef<PendingAcpEvent[]>([]);
     const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     useEffect(() => { acpSessionsRef.current = acpSessions; }, [acpSessions]);
+
+    useEffect(() => {
+        if (!isConnected) {
+            cancellingAgentIdsRef.current.clear();
+        }
+    }, [isConnected]);
 
     // Synchronize agents with backend on connect and listen for remote updates
     useEffect(() => {
@@ -444,6 +468,7 @@ export const useAgents = ({
     }, []);
 
     const removeAgentFromSessions = useCallback((agentId: string, wasSelected: boolean) => {
+        cancellingAgentIdsRef.current.delete(agentId);
         setAcpSessions((prev) => {
             const newSessions = new Map(prev);
             const sessionToRemove = newSessions.get(agentId);
@@ -471,6 +496,7 @@ export const useAgents = ({
             for (const [agentId, session] of next) {
                 if (session.projectId === projectId) {
                     closedAgentIdsRef.current.add(agentId);
+                    cancellingAgentIdsRef.current.delete(agentId);
                     next.delete(agentId);
                 }
             }
@@ -548,21 +574,8 @@ export const useAgents = ({
                     };
                 }
                 const isProcessing = promptState.is_processing;
-                // A finished call gets a tool_result; its tool_call status stays in_progress/pending.
-                // Only calls without a result were actually cut off when the turn ended.
-                const completedToolIds = new Set(
-                    existing.messages.flatMap((msg) => (msg.role === 'tool_result' ? [msg.id] : [])),
-                );
                 const messages = !isProcessing
-                    ? existing.messages.map((msg) => {
-                        if (msg.role === 'tool_call' && !completedToolIds.has(msg.id)) {
-                            const tc = msg as AcpToolCallMessage;
-                            if (!tc.status || tc.status === 'in_progress' || tc.status === 'pending') {
-                                return { ...tc, status: 'canceled' as const };
-                            }
-                        }
-                        return msg;
-                    })
+                    ? markUnfinishedToolCallsCanceled(existing.messages)
                     : existing.messages;
 
                 return {
@@ -977,6 +990,7 @@ export const useAgents = ({
 
     const reconnectToAcpAgents = useCallback(() => {
         if (!wsRef.current || !isConnected) return;
+        cancellingAgentIdsRef.current.clear();
 
         wsRef.current.emit('acp:reconnect', {}, (response: any) => {
             if (!response.success) return;
@@ -1026,7 +1040,7 @@ export const useAgents = ({
 
                 newSessions.forEach((session, agentId) => {
                     if (!activeAgents.find((a: any) => a.id === agentId)) {
-                        newSessions.set(agentId, { ...session, isActive: false });
+                        newSessions.set(agentId, { ...session, isActive: false, isProcessing: false });
                     }
                 });
 
@@ -1371,28 +1385,29 @@ export const useAgents = ({
 
     const cancelPrompt = useCallback((agentId: string) => {
         if (!wsRef.current || !isConnected) return;
+        if (cancellingAgentIdsRef.current.has(agentId)) return;
 
+        cancellingAgentIdsRef.current.add(agentId);
         wsRef.current.emit('acp:cancel', { agent_id: agentId }, (response: any) => {
-            if (!response.success) return;
+            cancellingAgentIdsRef.current.delete(agentId);
+            flushPendingAcpMessages();
+
+            if (!response?.success) {
+                console.error('Failed to cancel prompt:', response?.error);
+                reconnectToAcpAgents();
+                return;
+            }
 
             setAcpSessions((prev) => {
                 const newSessions = new Map(prev);
                 const existing = newSessions.get(agentId);
                 if (!existing) return newSessions;
-                const updatedMessages = existing.messages.map((msg) => {
-                    if (msg.role === 'tool_call') {
-                        const tc = msg as AcpToolCallMessage;
-                        if (!tc.status || tc.status === 'in_progress' || tc.status === 'pending') {
-                            return { ...tc, status: 'canceled' as const };
-                        }
-                    }
-                    return msg;
-                });
+                const updatedMessages = markUnfinishedToolCallsCanceled(existing.messages);
                 newSessions.set(agentId, { ...existing, messages: updatedMessages, isProcessing: false });
                 return newSessions;
             });
         });
-    }, [wsRef, isConnected]);
+    }, [wsRef, isConnected, flushPendingAcpMessages, reconnectToAcpAgents]);
 
     const sendQueuedPromptNow = useCallback((agentId: string, itemId: string) => {
         if (!wsRef.current || !isConnected) return;
@@ -1409,19 +1424,24 @@ export const useAgents = ({
 
     const stopAgent = useCallback((agentId: string) => {
         if (!wsRef.current || !isConnected) return;
+        cancellingAgentIdsRef.current.delete(agentId);
 
         wsRef.current.emit('acp:stop', { agent_id: agentId }, (response: any) => {
-            if (!response.success) return;
+            if (!response?.success) {
+                console.error('Failed to stop agent:', response?.error);
+                reconnectToAcpAgents();
+                return;
+            }
 
             setAcpSessions((prev) => {
                 const newSessions = new Map(prev);
                 const existing = newSessions.get(agentId);
                 if (!existing) return newSessions;
-                newSessions.set(agentId, { ...existing, isActive: false });
+                newSessions.set(agentId, { ...existing, isActive: false, isProcessing: false });
                 return newSessions;
             });
         });
-    }, [wsRef, isConnected]);
+    }, [wsRef, isConnected, reconnectToAcpAgents]);
 
     const closeAgent = useCallback((agentId: string) => {
         closedAgentIdsRef.current.add(agentId);
@@ -1488,6 +1508,7 @@ export const useAgents = ({
         setSelectedAgentId(null);
         agentCounterRef.current.clear();
         closedAgentIdsRef.current.clear();
+        cancellingAgentIdsRef.current.clear();
         pendingEventsRef.current = [];
         toolOutputCache.clear();
         if (flushTimerRef.current) {

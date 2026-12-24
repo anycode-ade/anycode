@@ -17,9 +17,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tokio::io::{self, AsyncBufReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{Notify, RwLock, broadcast, mpsc, oneshot};
+use tokio::sync::{Notify, RwLock, broadcast, mpsc, oneshot, watch};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tracing::{debug, error, info, warn};
 
@@ -711,18 +712,62 @@ struct PendingConfigUpdate {
     response_tx: tokio::sync::oneshot::Sender<Result<SessionConfigSelectors, String>>,
 }
 
+const DEFAULT_CANCEL_TIMEOUT: Duration = Duration::from_secs(4);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptTurnOutcome {
+    Finished,
+    ForceTerminated,
+}
+
+pub struct CancelPromptWaiter {
+    processing_rx: watch::Receiver<bool>,
+    timeout: Duration,
+}
+
+impl CancelPromptWaiter {
+    pub async fn wait(mut self) -> Result<()> {
+        let wait_result = tokio::time::timeout(
+            self.timeout,
+            self.processing_rx.wait_for(|&is_processing| !is_processing),
+        )
+        .await;
+
+        match wait_result {
+            Ok(Ok(_)) => Ok(()),
+            // Sender dropped because the agent exited; it is no longer processing.
+            Ok(Err(_)) => Ok(()),
+            Err(_) => Err(anyhow!("Timed out waiting for agent turn to stop")),
+        }
+    }
+}
+
+fn set_processing_state(
+    is_processing: &AtomicBool,
+    processing_tx: &watch::Sender<bool>,
+    value: bool,
+) -> bool {
+    let previous = is_processing.swap(value, Ordering::SeqCst);
+    // Use send_replace so the stored value updates even when no cancel waiter is subscribed yet.
+    processing_tx.send_replace(value);
+    previous
+}
+
 pub struct AcpAgent {
     agent_id: String,
     agent_name: String,
     connection: Option<ConnectionTo<agent_client_protocol::Agent>>,
     session_id: Option<acp::SessionId>,
+    started: bool,
     ready: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
     is_processing: Arc<AtomicBool>,
+    processing_tx: Arc<watch::Sender<bool>>,
     message_sender: Option<broadcast::Sender<AcpMessage>>,
     config_sender: Option<mpsc::Sender<PendingConfigUpdate>>,
     cancel_sender: Arc<tokio::sync::Mutex<Option<mpsc::Sender<()>>>>,
     auth_sender: Arc<tokio::sync::Mutex<Option<mpsc::Sender<(String, oneshot::Sender<Result<SessionBootstrap>>)>>>>,
-    shutdown_sender: Option<mpsc::Sender<()>>,
+    shutdown_sender: Arc<tokio::sync::Mutex<Option<mpsc::Sender<oneshot::Sender<()>>>>>,
     process_handle: Option<tokio::task::JoinHandle<()>>,
     io_handle: Option<tokio::task::JoinHandle<()>>,
     history: Arc<tokio::sync::Mutex<Vec<AcpMessage>>>,
@@ -736,6 +781,7 @@ pub struct AcpAgent {
     /// Set by Stop. While set, queued prompts wait until the user sends one explicitly.
     /// Written only while holding the `queue` lock.
     queue_paused: Arc<AtomicBool>,
+    cancel_timeout: Duration,
     pub acp_db: Option<Arc<crate::acp_db::AcpDb>>,
     pub terminal_manager: Arc<crate::acp_terminal::AcpTerminalManager>,
 }
@@ -755,19 +801,23 @@ impl AcpAgent {
         }
 
         let terminal_manager = Arc::new(crate::acp_terminal::AcpTerminalManager::new());
+        let (processing_tx, _) = watch::channel(false);
 
         Self {
             agent_id,
             agent_name,
             connection: None,
             session_id: None,
+            started: false,
             ready: Arc::new(AtomicBool::new(false)),
+            alive: Arc::new(AtomicBool::new(false)),
             is_processing: Arc::new(AtomicBool::new(false)),
+            processing_tx: Arc::new(processing_tx),
             message_sender: None,
             config_sender: None,
             cancel_sender: Arc::new(tokio::sync::Mutex::new(None)),
             auth_sender: Arc::new(tokio::sync::Mutex::new(None)),
-            shutdown_sender: None,
+            shutdown_sender: Arc::new(tokio::sync::Mutex::new(None)),
             process_handle: None,
             io_handle: None,
             history: Arc::new(tokio::sync::Mutex::new(Vec::new())),
@@ -777,9 +827,19 @@ impl AcpAgent {
             queue: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             queue_notify: Arc::new(Notify::new()),
             queue_paused: Arc::new(AtomicBool::new(false)),
+            cancel_timeout: DEFAULT_CANCEL_TIMEOUT,
             acp_db,
             terminal_manager,
         }
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub fn set_cancel_timeout_for_test(&mut self, timeout: Duration) {
+        self.cancel_timeout = timeout;
     }
 
     pub async fn get_auth_sender(&self) -> Option<mpsc::Sender<(String, oneshot::Sender<Result<SessionBootstrap>>)>> {
@@ -831,18 +891,26 @@ impl AcpAgent {
             *auth_sender_guard = Some(auth_tx);
         }
 
-        let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
-        self.shutdown_sender = Some(shutdown_tx);
+        let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<oneshot::Sender<()>>(1);
+        {
+            let mut shutdown_guard = self.shutdown_sender.lock().await;
+            *shutdown_guard = Some(shutdown_tx);
+        }
 
         let (bootstrap_tx, bootstrap_rx) = oneshot::channel::<Result<SessionBootstrapOutcome>>();
 
         // Spawn agent process
         let (mut child, stdin, stdout, stderr) =
             Self::spawn_agent_process(cmd, args, env.as_ref(), &self.project_root).await?;
+        let child_pid = child.id();
+        self.started = true;
+        self.alive.store(true, Ordering::SeqCst);
 
         // Setup connection and run in LocalSet
         let ready_clone = self.ready.clone();
+        let alive_clone = self.alive.clone();
         let is_processing_clone = self.is_processing.clone();
+        let processing_tx_clone = self.processing_tx.clone();
         let agent_id_clone = self.agent_id.clone();
         let history_clone = self.history.clone();
         let message_sender_clone = history_tx.clone();
@@ -854,6 +922,8 @@ impl AcpAgent {
         let acp_db_clone = self.acp_db.clone();
         let project_root_clone = self.project_root.clone();
         let terminal_manager_clone = self.terminal_manager.clone();
+        let shutdown_sender_clone = self.shutdown_sender.clone();
+        let cancel_timeout = self.cancel_timeout;
 
         let local_set_handle = tokio::task::spawn_blocking(move || {
             tokio::runtime::Handle::current().block_on(async {
@@ -863,7 +933,9 @@ impl AcpAgent {
                         Self::run_agent(
                             agent_id_clone,
                             ready_clone,
+                            alive_clone,
                             is_processing_clone,
+                            processing_tx_clone,
                             history_clone,
                             history_manager_clone,
                             queue_clone,
@@ -882,6 +954,8 @@ impl AcpAgent {
                             acp_db_clone,
                             project_root_clone,
                             terminal_manager_clone,
+                            shutdown_sender_clone,
+                            cancel_timeout,
                         )
                         .await;
                     })
@@ -900,12 +974,13 @@ impl AcpAgent {
                     }
                     debug!("ACP agent process ended");
                 }
-                _ = shutdown_rx.recv() => {
-                    if let Err(err) = child.kill().await {
-                        debug!("ACP agent process kill failed: {}", err);
-                    }
-                    let _ = child.wait().await;
+                maybe_done = shutdown_rx.recv() => {
+                    crate::acp_terminal::kill_process_tree(&mut child, child_pid).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
                     debug!("ACP agent process stopped manually");
+                    if let Some(done_tx) = maybe_done {
+                        let _ = done_tx.send(());
+                    }
                 }
             }
         });
@@ -976,12 +1051,14 @@ impl AcpAgent {
                 command.env(key, resolved_val);
             }
         }
-        let mut child = command
+        command
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut child = command.spawn()?;
 
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
@@ -1011,7 +1088,9 @@ impl AcpAgent {
     async fn run_agent(
         agent_id: String,
         ready: Arc<AtomicBool>,
+        alive: Arc<AtomicBool>,
         is_processing: Arc<AtomicBool>,
+        processing_tx: Arc<watch::Sender<bool>>,
         history: Arc<tokio::sync::Mutex<Vec<AcpMessage>>>,
         history_manager: Arc<RwLock<AcpHistoryManager>>,
         queue: Arc<tokio::sync::Mutex<Vec<AcpQueuedMessage>>>,
@@ -1030,6 +1109,8 @@ impl AcpAgent {
         acp_db: Option<Arc<crate::acp_db::AcpDb>>,
         project_root: PathBuf,
         terminal_manager: Arc<crate::acp_terminal::AcpTerminalManager>,
+        shutdown_sender: Arc<tokio::sync::Mutex<Option<mpsc::Sender<oneshot::Sender<()>>>>>,
+        cancel_timeout: Duration,
     ) {
         // Clone history before moving client_impl
         let history_for_prompt = history.clone();
@@ -1066,7 +1147,12 @@ impl AcpAgent {
 
         let agent_id_for_conn = agent_id.clone();
         let agent_id_for_error = agent_id.clone();
+        let ready_for_conn = ready.clone();
+        let alive_for_conn = alive.clone();
         let is_processing_for_conn = is_processing.clone();
+        let processing_tx_for_conn = processing_tx.clone();
+        let message_sender_for_exit = message_sender.clone();
+        let terminal_manager_for_exit = terminal_manager.clone();
         let run_result = Client
             .builder()
             .name(format!("anycode-{}", agent_id))
@@ -1111,12 +1197,13 @@ impl AcpAgent {
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
-                async move |req: acp::WaitForTerminalExitRequest, responder, _cx| {
-                    responder.respond(
-                        client_impl_for_wait_terminal
-                            .wait_for_terminal_exit(req)
-                            .await?,
-                    )
+                async move |req: acp::WaitForTerminalExitRequest, responder, cx| {
+                    let client = client_impl_for_wait_terminal.clone();
+                    cx.spawn(async move {
+                        let result = client.wait_for_terminal_exit(req).await;
+                        responder.respond_with_result(result)
+                    })?;
+                    Ok(())
                 },
                 agent_client_protocol::on_receive_request!(),
             )
@@ -1228,7 +1315,7 @@ impl AcpAgent {
                     }
                 };
 
-                ready.store(true, Ordering::SeqCst);
+                ready_for_conn.store(true, Ordering::SeqCst);
 
                 Self::emit_session_config_messages(
                     &message_sender,
@@ -1241,7 +1328,10 @@ impl AcpAgent {
                 Self::run_prompt_loop(
                     &conn,
                     &agent_id,
+                    &ready_for_conn,
+                    &alive_for_conn,
                     &is_processing_for_conn,
+                    &processing_tx_for_conn,
                     &message_sender,
                     history_for_prompt,
                     history_manager,
@@ -1253,6 +1343,8 @@ impl AcpAgent {
                     &mut config_rx,
                     &mut cancel_rx,
                     terminal_manager,
+                    shutdown_sender,
+                    cancel_timeout,
                 )
                 .await;
                 Ok(())
@@ -1265,7 +1357,15 @@ impl AcpAgent {
                 agent_id_for_error, e
             );
         }
-        is_processing.store(false, Ordering::SeqCst);
+        terminal_manager_for_exit.kill_all().await;
+        ready.store(false, Ordering::SeqCst);
+        alive.store(false, Ordering::SeqCst);
+        let was_processing = set_processing_state(&is_processing, &processing_tx, false);
+        if was_processing {
+            let _ = message_sender_for_exit.send(AcpMessage::PromptState(AcpPromptState {
+                is_processing: false,
+            }));
+        }
     }
 
     fn spawn_stderr_reader(
@@ -1615,7 +1715,10 @@ impl AcpAgent {
     async fn run_prompt_loop(
         conn: &ConnectionTo<agent_client_protocol::Agent>,
         agent_id: &str,
+        ready: &AtomicBool,
+        alive: &AtomicBool,
         is_processing: &AtomicBool,
+        processing_tx: &watch::Sender<bool>,
         message_sender: &broadcast::Sender<AcpMessage>,
         history: Arc<tokio::sync::Mutex<Vec<AcpMessage>>>,
         history_manager: Arc<RwLock<AcpHistoryManager>>,
@@ -1627,6 +1730,8 @@ impl AcpAgent {
         config_rx: &mut mpsc::Receiver<PendingConfigUpdate>,
         cancel_rx: &mut mpsc::Receiver<()>,
         terminal_manager: Arc<crate::acp_terminal::AcpTerminalManager>,
+        shutdown_sender: Arc<tokio::sync::Mutex<Option<mpsc::Sender<oneshot::Sender<()>>>>>,
+        cancel_timeout: Duration,
     ) {
         info!(
             "Starting prompt handling loop for agent {} with session {}",
@@ -1639,13 +1744,13 @@ impl AcpAgent {
             while cancel_rx.try_recv().is_ok() {}
 
             // First check if there is an item in the queue to process
-            let next_prompt = {
+            let (next_prompt, was_processing) = {
                 let mut q = queue.lock().await;
                 if !q.is_empty() && !queue_paused.load(Ordering::SeqCst) {
-                    is_processing.store(true, Ordering::SeqCst);
-                    Some(q.remove(0))
+                    let was = set_processing_state(is_processing, processing_tx, true);
+                    (Some(q.remove(0)), was)
                 } else {
-                    None
+                    (None, false)
                 }
             };
 
@@ -1667,8 +1772,6 @@ impl AcpAgent {
                     queue: current_queue,
                 }));
 
-                // Immediately mark agent as processing so incoming prompts are queued
-                let was_processing = is_processing.swap(true, Ordering::SeqCst);
                 if !was_processing {
                     let _ = message_sender.send(AcpMessage::PromptState(AcpPromptState {
                         is_processing: true,
@@ -1708,9 +1811,9 @@ impl AcpAgent {
                     );
                 }
 
-                // Handle prompt with cancellation support. Stop already dropped the prompts queued
-                // before it (see cancel_prompt), so prompts sent after Stop are not cleared here.
-                Self::handle_prompt_with_cancellation(
+                // Handle prompt with cancellation support. Stop keeps queued prompts paused
+                // (see cancel_prompt), so prompts sent after Stop are not cleared here.
+                let outcome = Self::handle_prompt_with_cancellation(
                     conn,
                     agent_id,
                     message_sender,
@@ -1721,13 +1824,27 @@ impl AcpAgent {
                     &prompt_capabilities,
                     cancel_rx,
                     &terminal_manager,
+                    &shutdown_sender,
+                    cancel_timeout,
                 )
                 .await;
+
+                if outcome == PromptTurnOutcome::ForceTerminated {
+                    // Mark ready/alive false BEFORE notifying CancelPromptWaiter so an immediate
+                    // follow-up prompt knows it must restart the terminated agent process.
+                    ready.store(false, Ordering::SeqCst);
+                    alive.store(false, Ordering::SeqCst);
+                    set_processing_state(is_processing, processing_tx, false);
+                    let _ = message_sender.send(AcpMessage::PromptState(AcpPromptState {
+                        is_processing: false,
+                    }));
+                    break;
+                }
 
                 // Only emit processing = false when queue is completely drained
                 let has_more = !queue.lock().await.is_empty() && !queue_paused.load(Ordering::SeqCst);
                 if !has_more {
-                    is_processing.store(false, Ordering::SeqCst);
+                    set_processing_state(is_processing, processing_tx, false);
 
                     // Send prompt state: processing finished
                     let _ = message_sender.send(AcpMessage::PromptState(AcpPromptState {
@@ -1780,31 +1897,32 @@ impl AcpAgent {
         prompt_capabilities: &acp::PromptCapabilities,
         cancel_rx: &mut mpsc::Receiver<()>,
         terminal_manager: &Arc<crate::acp_terminal::AcpTerminalManager>,
-    ) {
+        shutdown_sender: &Arc<tokio::sync::Mutex<Option<mpsc::Sender<oneshot::Sender<()>>>>>,
+        cancel_timeout: Duration,
+    ) -> PromptTurnOutcome {
         // Stop pressed after the turn started but before the request was sent cancels this
         // turn. Do not send the prompt at all.
         if cancel_rx.try_recv().is_ok() {
             info!("Prompt cancelled before it was sent to agent {}", agent_id);
-            return;
+            return PromptTurnOutcome::Finished;
         }
 
         let blocks = Self::prepare_prompt_blocks(prompt, attachments, prompt_capabilities);
         let prompt_request = acp::PromptRequest::new(session_id.clone(), blocks);
 
-        // Clone connection for cancellation
-        let conn_for_prompt = conn.clone();
+        // Send the prompt request and keep its request ID so Stop can send both
+        // ACP `session/cancel` and JSON-RPC `$/cancel_request`.
+        let sent_prompt = conn.send_request(prompt_request);
+        let prompt_request_id = sent_prompt.id().clone();
         let conn_for_cancel = conn.clone();
 
         // Pin the prompt future
-        let mut prompt_fut = std::pin::pin!(async move {
-            conn_for_prompt
-                .send_request(prompt_request)
-                .block_task()
-                .await
-        });
+        let mut prompt_fut = std::pin::pin!(sent_prompt.block_task());
 
-        // Track if we've sent cancel notification
+        // Track if we've sent cancel notification and keep a single fixed deadline
+        // so duplicate cancel clicks do not extend the grace period.
         let mut cancel_sent = false;
+        let mut cancel_deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
 
         // Wait for prompt completion or cancel signal
         loop {
@@ -1815,37 +1933,72 @@ impl AcpAgent {
                             info!("Prompt ended successfully for agent {}, response: {:?}", agent_id, response);
                         }
                         Err(e) => {
-                            error!("Failed to end prompt for agent {}, error: {}", agent_id, e);
+                            if cancel_sent {
+                                info!("Prompt ended after cancel for agent {}: {}", agent_id, e);
+                            } else {
+                                error!("Failed to end prompt for agent {}, error: {}", agent_id, e);
 
-                            // Save to history
-                            let message_for_ui = {
-                                let mut hist = history.lock().await;
-                                AcpClientImpl::append_or_push_error_message(&mut hist, &e.to_string())
-                            };
+                                // Save to history
+                                let message_for_ui = {
+                                    let mut hist = history.lock().await;
+                                    AcpClientImpl::append_or_push_error_message(&mut hist, &e.to_string())
+                                };
 
-                            // Send error message to UI
-                            let _ = message_sender.send(message_for_ui);
+                                // Send error message to UI
+                                let _ = message_sender.send(message_for_ui);
+                            }
                         }
                     }
-                    break;
+                    return PromptTurnOutcome::Finished;
                 }
-                _ = cancel_rx.recv() => {
+                maybe_cancel = cancel_rx.recv() => {
+                    let Some(()) = maybe_cancel else {
+                        return PromptTurnOutcome::Finished;
+                    };
                     if !cancel_sent {
                         cancel_sent = true;
+                        cancel_deadline = Some(Box::pin(tokio::time::sleep(cancel_timeout)));
                         info!("Cancelling current prompt for agent {}", agent_id);
                         // Kill any active terminal commands for this session immediately
                         terminal_manager.kill_all_for_session(session_id.0.as_ref()).await;
-                        // Send cancel notification to agent via ACP protocol
+                        // Send ACP session/cancel notification
                         if let Err(e) = conn_for_cancel
                             .send_notification(acp::CancelNotification::new(session_id.clone()))
                         {
-                            error!("Failed to send cancel notification for agent {}: {}", agent_id, e);
+                            error!("Failed to send session/cancel notification for agent {}: {}", agent_id, e);
+                        }
+                        // Also send JSON-RPC $/cancel_request for the in-flight prompt request
+                        if let Err(e) = conn_for_cancel.send_cancel_request(prompt_request_id.clone()) {
+                            debug!("Failed to send $/cancel_request for agent {}: {}", agent_id, e);
                         }
                     }
                 }
-                _ = tokio::time::sleep(tokio::time::Duration::from_secs(4)), if cancel_sent => {
-                    warn!("Agent {} prompt turn timed out 4s after cancel notification; breaking loop", agent_id);
-                    break;
+                _ = async {
+                    cancel_deadline.as_mut().expect("guarded by is_some").await
+                }, if cancel_deadline.is_some() => {
+                    warn!(
+                        "Agent {} prompt turn timed out {:?} after cancel; force-terminating agent process",
+                        agent_id, cancel_timeout
+                    );
+                    terminal_manager.kill_all_for_session(session_id.0.as_ref()).await;
+
+                    if let Some(shutdown_tx) = shutdown_sender.lock().await.take() {
+                        let (done_tx, done_rx) = oneshot::channel();
+                        if shutdown_tx.send(done_tx).await.is_ok() {
+                            let _ = tokio::time::timeout(Duration::from_secs(3), done_rx).await;
+                        }
+                    }
+
+                    let notice = {
+                        let mut hist = history.lock().await;
+                        AcpClientImpl::append_or_push_error_message(
+                            &mut hist,
+                            "Agent did not respond to cancel and was stopped. Start a new session to continue.",
+                        )
+                    };
+                    let _ = message_sender.send(notice);
+
+                    return PromptTurnOutcome::ForceTerminated;
                 }
             }
         }
@@ -2102,8 +2255,9 @@ impl AcpAgent {
 
                         all_sessions.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
 
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
+                        let child_pid = child.id();
+                        crate::acp_terminal::kill_process_tree(&mut child, child_pid).await;
+                        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
 
                         Ok(all_sessions)
                     })
@@ -2116,20 +2270,27 @@ impl AcpAgent {
 
     pub async fn stop(&mut self) {
         self.ready.store(false, Ordering::SeqCst);
+        self.alive.store(false, Ordering::SeqCst);
+        set_processing_state(&self.is_processing, &self.processing_tx, false);
         self.terminal_manager.kill_all().await;
         self.clear_queue().await;
-        if let Some(shutdown_tx) = self.shutdown_sender.take() {
-            let _ = shutdown_tx.send(()).await;
+
+        if let Some(shutdown_tx) = self.shutdown_sender.lock().await.take() {
+            let (done_tx, done_rx) = oneshot::channel();
+            if shutdown_tx.send(done_tx).await.is_ok() {
+                let _ = tokio::time::timeout(Duration::from_secs(3), done_rx).await;
+            }
         }
         if let Some(handle) = self.process_handle.take() {
-            let _ = handle.await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
         }
         if let Some(handle) = self.io_handle.take() {
-            handle.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(1), handle).await;
         }
         self.connection = None;
         self.session_id = None;
         self.config_sender = None;
+        *self.cancel_sender.lock().await = None;
     }
 
     pub async fn send_prompt(
@@ -2137,6 +2298,11 @@ impl AcpAgent {
         prompt: String,
         attachments: Vec<AcpPromptAttachment>,
     ) -> Result<String> {
+        if self.started && !self.is_alive() {
+            return Err(anyhow!(
+                "Agent process is no longer running. Start a new session to continue."
+            ));
+        }
         let queued_id = self.enqueue_prompt(prompt, attachments).await;
         Ok(queued_id)
     }
@@ -2345,15 +2511,11 @@ impl AcpAgent {
         Ok(())
     }
 
-    pub async fn cancel_prompt(&self) -> Result<()> {
-        let cancel_sender_guard = self.cancel_sender.lock().await;
-        let cancel_tx = match cancel_sender_guard.as_ref() {
-            Some(tx) => tx,
-            None => return Err(anyhow!("Cancel sender not initialized")),
-        };
-
+    pub async fn cancel_prompt(&self) -> Result<CancelPromptWaiter> {
         if let Some(ref session_id) = self.session_id {
-            self.terminal_manager.kill_all_for_session(session_id.0.as_ref()).await;
+            self.terminal_manager
+                .kill_all_for_session(session_id.0.as_ref())
+                .await;
         } else {
             self.terminal_manager.kill_all().await;
         }
@@ -2365,9 +2527,41 @@ impl AcpAgent {
             self.queue_paused.store(true, Ordering::SeqCst);
         }
 
-        // Send cancel signal to agent
-        cancel_tx.send(()).await?;
-        Ok(())
+        let processing_rx = self.processing_tx.subscribe();
+        let cancel_sender = self.cancel_sender.lock().await.clone();
+
+        match cancel_sender {
+            Some(cancel_tx) => match cancel_tx.try_send(()) {
+                Ok(()) | Err(mpsc::error::TrySendError::Full(())) => {}
+                Err(mpsc::error::TrySendError::Closed(())) => {
+                    if !self.is_processing() || !self.is_alive() {
+                        set_processing_state(&self.is_processing, &self.processing_tx, false);
+                        if let Some(sender) = &self.message_sender {
+                            let _ = sender.send(AcpMessage::PromptState(AcpPromptState {
+                                is_processing: false,
+                            }));
+                        }
+                    } else {
+                        return Err(anyhow!("Cancel channel closed"));
+                    }
+                }
+            },
+            None => {
+                if self.is_processing() {
+                    return Err(anyhow!("Cancel sender not initialized"));
+                }
+                if let Some(sender) = &self.message_sender {
+                    let _ = sender.send(AcpMessage::PromptState(AcpPromptState {
+                        is_processing: false,
+                    }));
+                }
+            }
+        }
+
+        Ok(CancelPromptWaiter {
+            processing_rx,
+            timeout: self.cancel_timeout + Duration::from_secs(5),
+        })
     }
 
     pub async fn set_session_config_option(&self, option: AcpSelectOption) -> Result<()> {
@@ -2509,8 +2703,9 @@ impl AcpManager {
         }
     }
 
-    /// Cancel current prompt for agent by agent_id.
-    pub async fn cancel_prompt(&self, agent_id: &str) -> Result<()> {
+    /// Cancel current prompt for agent by agent_id and return a waiter that resolves
+    /// once the active turn has actually stopped (or been force-terminated).
+    pub async fn cancel_prompt(&self, agent_id: &str) -> Result<CancelPromptWaiter> {
         if let Some(agent) = self.agents.get(agent_id) {
             agent.cancel_prompt().await
         } else {
@@ -2656,6 +2851,9 @@ impl AcpManager {
 
     pub async fn send_agent_queued_prompt_now(&self, agent_id: &str, item_id: &str) -> bool {
         if let Some(agent) = self.agents.get(agent_id) {
+            if agent.started && !agent.is_alive() {
+                return false;
+            }
             agent.send_queued_prompt_now(item_id).await
         } else {
             false
@@ -2698,6 +2896,367 @@ mod workspace_tests {
 
         assert!(status.success());
         assert_eq!(String::from_utf8(output).unwrap().trim(), expected_root);
+    }
+
+    /// Minimal JSON-RPC stdio ACP mock agent used to test real cancellation paths.
+    const MOCK_ACP_AGENT_PY: &str = r#"
+import json
+import os
+import sys
+import threading
+import time
+
+mode = sys.argv[1]
+log_path = sys.argv[2]
+heartbeat_path = sys.argv[3] if len(sys.argv) > 3 else None
+
+write_lock = threading.Lock()
+cancel_event = threading.Event()
+pending_responses = {}
+pending_cond = threading.Condition()
+next_req_id = 1000
+current_session_id = "mock-session-1"
+
+def log_event(event):
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(event) + "\n")
+        f.flush()
+
+def send(msg):
+    with write_lock:
+        sys.stdout.write(json.dumps(msg) + "\n")
+        sys.stdout.flush()
+
+def send_client_request(method, params):
+    global next_req_id
+    with pending_cond:
+        req_id = next_req_id
+        next_req_id += 1
+        pending_responses[req_id] = None
+    send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+    with pending_cond:
+        while pending_responses[req_id] is None:
+            pending_cond.wait(timeout=0.05)
+        return pending_responses.pop(req_id)
+
+def handle_prompt(req_id, params):
+    cancel_event.clear()
+    blocks = params.get("prompt", [])
+    text = blocks[0].get("text", "") if blocks else ""
+    log_event({"event": "prompt_start", "text": text})
+
+    if text == "quick":
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": current_session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "quick-ok"}
+                }
+            }
+        })
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        return
+
+    if mode == "cooperative":
+        while not cancel_event.is_set():
+            time.sleep(0.02)
+        log_event({"event": "prompt_cancelled"})
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "cancelled"}})
+    elif mode == "unresponsive":
+        # Ignore cancel and keep doing background work until killed by OS.
+        while True:
+            if heartbeat_path:
+                with open(heartbeat_path, "a", encoding="utf-8") as hf:
+                    hf.write("tick\n")
+                    hf.flush()
+            time.sleep(0.04)
+    elif mode == "terminal_wait":
+        create_resp = send_client_request("terminal/create", {
+            "sessionId": current_session_id,
+            "command": "sh",
+            "args": ["-c", "sleep 30 & wait"],
+        })
+        term_id = create_resp["result"]["terminalId"]
+        log_event({"event": "terminal_created", "terminalId": term_id})
+        exit_resp = send_client_request("terminal/wait_for_exit", {
+            "sessionId": current_session_id,
+            "terminalId": term_id,
+        })
+        log_event({"event": "terminal_exited", "exit": exit_resp.get("result")})
+        # Wait briefly for cancel signal (or finish cancelled immediately)
+        cancel_event.wait(timeout=1.0)
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "cancelled"}})
+
+for raw_line in sys.stdin:
+    line = raw_line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if "method" not in msg and "id" in msg:
+        with pending_cond:
+            if msg["id"] in pending_responses:
+                pending_responses[msg["id"]] = msg
+                pending_cond.notify_all()
+        continue
+
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": True},
+                "authMethods": []
+            }
+        })
+    elif method == "session/new":
+        log_event({"event": "session_new"})
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"sessionId": current_session_id}
+        })
+    elif method == "session/load":
+        current_session_id = params.get("sessionId", current_session_id)
+        log_event({"event": "session_load", "sessionId": current_session_id})
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {}
+        })
+    elif method == "session/prompt":
+        t = threading.Thread(target=handle_prompt, args=(req_id, params), daemon=True)
+        t.start()
+    elif method in ("session/cancel", "$/cancel_request"):
+        log_event({"event": "cancel_received", "method": method})
+        cancel_event.set()
+"#;
+
+    async fn wait_for_condition(
+        timeout: std::time::Duration,
+        mut check: impl FnMut() -> bool,
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while tokio::time::Instant::now() < deadline {
+            if check() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        check()
+    }
+
+    #[tokio::test]
+    async fn cancel_prompt_stops_cooperative_agent_and_waits_for_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("mock_acp.py");
+        let log_path = dir.path().join("events.jsonl");
+        std::fs::write(&script, MOCK_ACP_AGENT_PY).unwrap();
+
+        let (fs_tx, _fs_rx) = tokio::sync::mpsc::channel(4);
+        let mut agent = AcpAgent::new_with_project_root(
+            "mock-coop".to_string(),
+            "Mock Coop".to_string(),
+            dir.path().to_path_buf(),
+            fs_tx,
+            None,
+        );
+
+        let args = vec![
+            script.to_string_lossy().to_string(),
+            "cooperative".to_string(),
+            log_path.to_string_lossy().to_string(),
+        ];
+        agent.start("python3", &args, None, None).await.unwrap();
+
+        agent.send_prompt("long task".to_string(), vec![]).await.unwrap();
+        assert!(
+            wait_for_condition(std::time::Duration::from_secs(3), || {
+                agent.is_processing()
+                    && std::fs::read_to_string(&log_path)
+                        .map(|s| s.contains("prompt_start"))
+                        .unwrap_or(false)
+            })
+            .await,
+            "agent should enter processing state and receive prompt"
+        );
+
+        let waiter = agent.cancel_prompt().await.unwrap();
+        waiter.wait().await.unwrap();
+
+        assert!(!agent.is_processing(), "agent must be idle once cancel waiter resolves");
+        assert!(agent.is_alive(), "cooperative cancel must keep the agent session alive");
+
+        assert!(
+            wait_for_condition(std::time::Duration::from_secs(2), || {
+                std::fs::read_to_string(&log_path)
+                    .map(|s| {
+                        s.contains("session/cancel")
+                            && s.contains("$/cancel_request")
+                            && s.contains("prompt_cancelled")
+                    })
+                    .unwrap_or(false)
+            })
+            .await,
+            "agent should receive both session/cancel and $/cancel_request and finish cancelled turn"
+        );
+
+        // Follow-up prompt on the same live session should still succeed.
+        agent.send_prompt("quick".to_string(), vec![]).await.unwrap();
+        assert!(
+            wait_for_condition(std::time::Duration::from_secs(3), || {
+                !agent.is_processing()
+                    && std::fs::read_to_string(&log_path)
+                        .map(|s| s.contains("\"quick\""))
+                        .unwrap_or(false)
+            })
+            .await,
+            "subsequent prompt should complete cleanly after cancel"
+        );
+
+        agent.stop().await;
+    }
+
+    #[tokio::test]
+    async fn cancel_prompt_force_terminates_unresponsive_agent_and_halts_background_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("mock_acp.py");
+        let log_path = dir.path().join("events.jsonl");
+        let heartbeat_path = dir.path().join("heartbeat.txt");
+        std::fs::write(&script, MOCK_ACP_AGENT_PY).unwrap();
+
+        let (fs_tx, _fs_rx) = tokio::sync::mpsc::channel(4);
+        let mut agent = AcpAgent::new_with_project_root(
+            "mock-stuck".to_string(),
+            "Mock Stuck".to_string(),
+            dir.path().to_path_buf(),
+            fs_tx,
+            None,
+        );
+        agent.set_cancel_timeout_for_test(std::time::Duration::from_millis(250));
+
+        let args = vec![
+            script.to_string_lossy().to_string(),
+            "unresponsive".to_string(),
+            log_path.to_string_lossy().to_string(),
+            heartbeat_path.to_string_lossy().to_string(),
+        ];
+        agent.start("python3", &args, None, None).await.unwrap();
+
+        agent.send_prompt("stuck task".to_string(), vec![]).await.unwrap();
+        assert!(
+            wait_for_condition(std::time::Duration::from_secs(3), || {
+                agent.is_processing()
+                    && std::fs::read_to_string(&heartbeat_path)
+                        .map(|s| !s.is_empty())
+                        .unwrap_or(false)
+            })
+            .await,
+            "unresponsive agent should be actively writing heartbeats"
+        );
+
+        let waiter = agent.cancel_prompt().await.unwrap();
+        waiter.wait().await.unwrap();
+
+        assert!(!agent.is_processing(), "agent must report not processing after force cancel");
+        assert!(
+            !agent.is_alive(),
+            "unresponsive agent process must already be marked dead when cancel waiter resolves"
+        );
+
+        let count_after_cancel = std::fs::read_to_string(&heartbeat_path)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let count_later = std::fs::read_to_string(&heartbeat_path)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            count_after_cancel, count_later,
+            "terminated agent must not continue executing work in the background"
+        );
+
+        // Sending another prompt to a force-terminated agent returns a clear error instead
+        // of silently queuing into a dead loop.
+        let err = agent
+            .send_prompt("after_stop".to_string(), vec![])
+            .await
+            .expect_err("terminated agent must reject follow-up prompts clearly");
+        assert!(
+            err.to_string().contains("no longer running"),
+            "unexpected error message: {}",
+            err
+        );
+
+        agent.stop().await;
+    }
+
+    #[tokio::test]
+    async fn cancel_prompt_unblocks_agent_waiting_for_terminal_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("mock_acp.py");
+        let log_path = dir.path().join("events.jsonl");
+        std::fs::write(&script, MOCK_ACP_AGENT_PY).unwrap();
+
+        let (fs_tx, _fs_rx) = tokio::sync::mpsc::channel(4);
+        let mut agent = AcpAgent::new_with_project_root(
+            "mock-term".to_string(),
+            "Mock Term".to_string(),
+            dir.path().to_path_buf(),
+            fs_tx,
+            None,
+        );
+
+        let args = vec![
+            script.to_string_lossy().to_string(),
+            "terminal_wait".to_string(),
+            log_path.to_string_lossy().to_string(),
+        ];
+        agent.start("python3", &args, None, None).await.unwrap();
+
+        agent.send_prompt("run slow command".to_string(), vec![]).await.unwrap();
+        assert!(
+            wait_for_condition(std::time::Duration::from_secs(3), || {
+                std::fs::read_to_string(&log_path)
+                    .map(|s| s.contains("terminal_created"))
+                    .unwrap_or(false)
+            })
+            .await,
+            "agent should create terminal and wait for exit"
+        );
+
+        // Give the agent a moment to enter terminal/wait_for_exit.
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        let started = std::time::Instant::now();
+        let waiter = agent.cancel_prompt().await.unwrap();
+        waiter.wait().await.unwrap();
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "cancelling during terminal/wait_for_exit must not deadlock or hit 4s timeout"
+        );
+        assert!(!agent.is_processing(), "agent must be idle after terminal cancel");
+        assert!(agent.is_alive(), "agent should remain alive after clean terminal cancel");
+
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            log.contains("terminal_exited")
+                && (log.contains("\"exitCode\"") || log.contains("\"signal\"")),
+            "terminal/wait_for_exit must return a non-null exit status, got log:\n{}",
+            log
+        );
+
+        agent.stop().await;
     }
 }
 

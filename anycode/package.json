@@ -13,6 +13,7 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:demo": "playwright test",
+    "test:e2e:backend": "playwright test --config playwright.backend.config.ts",
     "tauri": "tauri"
   },
   "keywords": [],

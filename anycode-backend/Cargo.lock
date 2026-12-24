@@ -105,6 +105,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "git2",
+ "libc",
  "lsp-types",
  "mime_guess",
  "notify",
