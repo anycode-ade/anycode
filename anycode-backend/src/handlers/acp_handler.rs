@@ -910,7 +910,7 @@ pub async fn handle_acp_queue_send_now(
 ) {
     info!("handle_acp_queue_send_now {:?}", request);
     let AcpQueueSendNowRequest { agent_id, item_id } = request;
-    let mut acp_manager = state.acp_manager.lock().await;
+    let acp_manager = state.acp_manager.lock().await;
     let success = acp_manager
         .send_agent_queued_prompt_now(&agent_id, &item_id)
         .await;

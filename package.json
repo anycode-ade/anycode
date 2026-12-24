@@ -13,6 +13,7 @@
     "dev:demo": "pnpm --filter anycode dev:demo",
     "build:demo": "pnpm --filter anycode build:demo",
     "test:demo": "pnpm --filter anycode test:demo",
+    "test:e2e:backend": "pnpm --filter anycode build && cargo build --manifest-path anycode-backend/Cargo.toml && pnpm --filter anycode test:e2e:backend",
     "tauri": "pnpm --filter anycode tauri",
     "tauri:dev": "pnpm --filter anycode tauri dev",
     "tauri:build": "pnpm --filter anycode tauri build"
