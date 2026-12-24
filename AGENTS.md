@@ -59,11 +59,12 @@ Anycode is an international project. All public artifacts — code, comments, sp
 - Pull Requests are merged via **Squash and merge** only. Keep PRs focused on one logical increment.
 
 ### 3. Board and Specifications
-- **GitHub Issues / Project Board** is the source of truth for task status and priority (interact via `gh` CLI when available).
+- **GitHub Issues / Project Board** is the source of truth for task status, assignees, and priority (interact via `gh` CLI when available; issues are labeled by `P0`–`P3` and `area:*`).
 - **Features, architecture, and major perf changes** start with a concise 1-page spec in `docs/specs/NNN-slug.md` based on `docs/specs/_template.md`.
   - Agents draft specs from human requirements after inspecting the codebase.
   - A human maintainer approves the spec before implementation begins.
 - **Small bugs and maintenance tasks** do not need a separate spec — use a clear GitHub Issue with reproduction steps and acceptance criteria.
+- **Task status / roadmap summaries:** When asked what tasks exist or what to work on next, combine `docs/specs/README.md` (Product Tracks & Dependency Graph) with live `gh issue list --state open`. Group tasks by **Product Track**, highlight **dependency/blocker chains** (what unblocks what, plus active assignees/PRs), and recommend 2–3 concrete next picks with clear rationale instead of dumping a flat list of issue numbers.
 
 ### 4. Verification Loop (Required Before Review)
 Before requesting review or opening a PR, run the checks relevant to the touched packages and fix failures from real logs:
