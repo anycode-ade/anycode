@@ -207,16 +207,10 @@ const projectRawUpdate = (rawMessage: AcpRawUpdateMessage): AcpMessage[] => {
     }
 
     if ((kind === 'user_message_chunk') && payload) {
-        // User chunks are emitted by ACP while replaying a loaded/resumed session.
-        // Strip fallback <system-instructions> blocks so replayed chats stay clean,
-        // and let handleAcpMessageImmediate de-duplicate live prompts.
-        const projected = contentBlockToMessages(payload.content, 'user');
-        return projected.flatMap((msg): AcpMessage[] => {
-            if (msg.role !== 'user') return [msg];
-            const cleaned = stripInjectedSystemInstructions(msg.content);
-            if (!cleaned.trim()) return [];
-            return [{ ...msg, content: cleaned }];
-        });
+        // User chunks are emitted by ACP while replaying a loaded/resumed session
+        // or echoing a live prompt. System instruction stripping runs after consecutive
+        // user chunks are merged so multi-chunk <system-instructions> blocks are removed cleanly.
+        return contentBlockToMessages(payload.content, 'user');
     }
 
     if ((kind === 'agent_thought_chunk') && payload) {
@@ -334,6 +328,78 @@ export const mergeServerAndOptimisticQueue = (
     const remainingOptimistic = pendingOptimistic.slice(addedOnServer);
 
     return [...incomingQueue, ...remainingOptimistic];
+};
+
+export const mergeChunkMessages = (messages: AcpMessage[]): AcpMessage[] => {
+    const merged: AcpMessage[] = [];
+
+    for (const item of messages) {
+        if (item.role === 'user' || item.role === 'assistant' || item.role === 'thought') {
+            const isChunk = Boolean(item.is_chunk);
+            const last = merged[merged.length - 1];
+            const lastIsFinalizedUserPrompt = Boolean(
+                last && last.role === 'user' && (last.checkpoint_id || last.client_id),
+            );
+
+            if (
+                isChunk
+                && last
+                && last.role === item.role
+                && !lastIsFinalizedUserPrompt
+                && (last.role === 'user' || last.role === 'assistant' || last.role === 'thought')
+            ) {
+                let nextContent = item.content;
+                if (last.content.endsWith('context canceled') && /^[A-Z]/.test(nextContent)) {
+                    nextContent = ': ' + nextContent;
+                }
+                merged[merged.length - 1] = {
+                    ...last,
+                    content: normalizeMessageContent(last.content + nextContent),
+                };
+                continue;
+            }
+
+            if (isChunk) {
+                merged.push({ ...item, is_chunk: undefined });
+                continue;
+            }
+        }
+
+        merged.push(item);
+    }
+
+    const sanitized: AcpMessage[] = [];
+    for (const item of merged) {
+        if (item.role !== 'user') {
+            sanitized.push(item);
+            continue;
+        }
+        const cleaned = stripInjectedSystemInstructions(item.content);
+        if (!cleaned.trim() && (!item.attachments || item.attachments.length === 0)) {
+            continue;
+        }
+        const normalizedItem: AcpUserMessage = cleaned === item.content
+            ? item
+            : { ...item, content: cleaned };
+
+        const prev = sanitized[sanitized.length - 1];
+        if (
+            prev
+            && prev.role === 'user'
+            && prev.content === normalizedItem.content
+            && !normalizedItem.checkpoint_id
+            && !normalizedItem.client_id
+        ) {
+            // Drop duplicate echoed user prompt that followed a finalized user message.
+            if (prev.client_id) {
+                sanitized[sanitized.length - 1] = { ...prev, client_id: undefined };
+            }
+            continue;
+        }
+        sanitized.push(normalizedItem);
+    }
+
+    return sanitized;
 };
 
 export const markUnfinishedToolCallsCanceled = (messages: AcpMessage[]): AcpMessage[] => {
@@ -529,43 +595,6 @@ export const useAgents = ({
         });
     }, [selectedAgentId]);
     
-    const mergeChunkMessages = (messages: AcpMessage[]): AcpMessage[] => {
-        const merged: AcpMessage[] = [];
-
-        for (const item of messages) {
-            if (item.role === 'user' || item.role === 'assistant' || item.role === 'thought') {
-                const isChunk = Boolean(item.is_chunk);
-                const last = merged[merged.length - 1];
-
-                if (
-                    isChunk
-                    && last
-                    && last.role === item.role
-                    && (last.role === 'user' || last.role === 'assistant' || last.role === 'thought')
-                ) {
-                    let nextContent = item.content;
-                    if (last.content.endsWith('context canceled') && /^[A-Z]/.test(nextContent)) {
-                        nextContent = ': ' + nextContent;
-                    }
-                    merged[merged.length - 1] = {
-                        ...last,
-                        content: normalizeMessageContent(last.content + nextContent),
-                    };
-                    continue;
-                }
-
-                if (isChunk) {
-                    merged.push({ ...item, is_chunk: undefined });
-                    continue;
-                }
-            }
-
-            merged.push(item);
-        }
-
-        return merged;
-    };
-
     const mergeConsecutiveErrors = (messages: AcpMessage[]): AcpMessage[] => {
         const merged: AcpMessage[] = [];
         for (const message of messages) {
@@ -791,10 +820,11 @@ export const useAgents = ({
                     }
 
                     if (projectedItem.role === 'user') {
+                        const cleanedChunk = stripInjectedSystemInstructions(projectedItem.content);
                         const lastUser = messages.findLast((m): m is AcpUserMessage => m.role === 'user');
                         // send_prompt adds the complete user message before ACP
                         // echoes user_message_chunk for the live prompt.
-                        if (lastUser && lastUser.content === projectedItem.content) {
+                        if (lastUser && cleanedChunk && lastUser.content === cleanedChunk) {
                             if (lastUser.client_id) {
                                 const idx = messages.lastIndexOf(lastUser);
                                 messages[idx] = {
@@ -1038,6 +1068,14 @@ export const useAgents = ({
     const setSessionModel = useCallback((agentId: string, option: AcpSelectOption) => {
         if (!wsRef.current || !isConnected) return;
 
+        const pending = pendingRoleDefaultsRef.current.get(agentId);
+        if (pending) {
+            pending.appliedModel = true;
+            if (pending.appliedReasoning || !pending.reasoning) {
+                pendingRoleDefaultsRef.current.delete(agentId);
+            }
+        }
+
         wsRef.current.emit('acp:set_model', {
             agent_id: agentId,
             option,
@@ -1049,6 +1087,14 @@ export const useAgents = ({
 
     const setSessionReasoning = useCallback((agentId: string, option: AcpSelectOption) => {
         if (!wsRef.current || !isConnected) return;
+
+        const pending = pendingRoleDefaultsRef.current.get(agentId);
+        if (pending) {
+            pending.appliedReasoning = true;
+            if (pending.appliedModel || !pending.model) {
+                pendingRoleDefaultsRef.current.delete(agentId);
+            }
+        }
 
         wsRef.current.emit('acp:set_reasoning', {
             agent_id: agentId,
@@ -1535,6 +1581,7 @@ export const useAgents = ({
     const stopAgent = useCallback((agentId: string) => {
         if (!wsRef.current || !isConnected) return;
         cancellingAgentIdsRef.current.delete(agentId);
+        pendingRoleDefaultsRef.current.delete(agentId);
 
         wsRef.current.emit('acp:stop', { agent_id: agentId }, (response: any) => {
             if (!response?.success) {

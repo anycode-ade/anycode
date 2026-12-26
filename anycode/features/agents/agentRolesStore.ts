@@ -97,6 +97,35 @@ const normalizeOptionalString = (value: unknown): string | undefined => {
   return trimmed.length > 0 ? trimmed : undefined;
 };
 
+const MAX_AVATAR_URL_LENGTH = 512 * 1024;
+const RASTER_DATA_URI_RE = /^data:image\/(png|jpeg|jpg|gif|webp|avif);base64,[A-Za-z0-9+/=\s]+$/i;
+
+/**
+ * Validates a role avatar URL or data URI.
+ * Allows only `https:`, `http:`, and raster base64 `data:image/*` URIs
+ * (rejecting `javascript:`, `file:`, `data:image/svg+xml`, relative paths, and oversized payloads).
+ */
+export const sanitizeAvatarUrl = (value: unknown): string | undefined => {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > MAX_AVATAR_URL_LENGTH) return undefined;
+
+  if (trimmed.toLowerCase().startsWith('data:')) {
+    return RASTER_DATA_URI_RE.test(trimmed) ? trimmed : undefined;
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    if ((parsed.protocol === 'https:' || parsed.protocol === 'http:') && parsed.hostname) {
+      return trimmed;
+    }
+  } catch {
+    return undefined;
+  }
+
+  return undefined;
+};
+
 export const normalizeAgentRoles = (raw: unknown): AgentRole[] => {
   if (!Array.isArray(raw)) {
     return DEFAULT_BUILT_IN_AGENT_ROLES.map((role) => ({ ...role }));
@@ -137,7 +166,7 @@ export const normalizeAgentRoles = (raw: unknown): AgentRole[] => {
       defaultAgentId: normalizeOptionalString(item.defaultAgentId),
       defaultModel: normalizeOptionalString(item.defaultModel),
       defaultReasoning: normalizeOptionalString(item.defaultReasoning),
-      avatar: normalizeOptionalString(item.avatar),
+      avatar: sanitizeAvatarUrl(item.avatar),
       isBuiltIn: isBuiltIn || undefined,
     });
   }
@@ -295,6 +324,10 @@ const persistRoles = (roles: AgentRole[]) => {
       console.error('Failed to persist agent roles to localStorage', err);
     }
   }
+  const selectedId = loadSelectedRoleId();
+  if (selectedId && !roles.some((role) => role.id === selectedId)) {
+    saveSelectedRoleId(null);
+  }
 };
 
 export interface AgentRoleInput {
@@ -344,7 +377,7 @@ export const agentRolesStore = {
       defaultAgentId: normalizeOptionalString(input.defaultAgentId),
       defaultModel: normalizeOptionalString(input.defaultModel),
       defaultReasoning: normalizeOptionalString(input.defaultReasoning),
-      avatar: normalizeOptionalString(input.avatar),
+      avatar: sanitizeAvatarUrl(input.avatar),
       isBuiltIn: input.isBuiltIn ? true : undefined,
     };
 
@@ -384,7 +417,7 @@ export const agentRolesStore = {
           ? normalizeOptionalString(patch.defaultReasoning)
           : role.defaultReasoning,
         avatar: patch.avatar !== undefined
-          ? normalizeOptionalString(patch.avatar)
+          ? sanitizeAvatarUrl(patch.avatar)
           : role.avatar,
         isBuiltIn: patch.isBuiltIn !== undefined ? (patch.isBuiltIn || undefined) : role.isBuiltIn,
       };

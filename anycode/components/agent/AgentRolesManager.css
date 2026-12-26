@@ -156,6 +156,12 @@
   color: var(--theme-muted-foreground, #999);
 }
 
+.agent-role-field-hint {
+  font-size: 0.76em;
+  color: #f5b942;
+  line-height: 1.35;
+}
+
 .agent-role-field input,
 .agent-role-field select,
 .agent-role-field textarea {

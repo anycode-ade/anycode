@@ -11,6 +11,7 @@ import {
   useAgentRoles,
   loadSelectedRoleId,
   saveSelectedRoleId,
+  sanitizeAvatarUrl,
 } from '../../features/agents/agentRolesStore';
 import type { WorkspaceProject } from '../../workspace';
 import './AcpEmptyPane.css';
@@ -49,6 +50,7 @@ export const AcpEmptyPane: React.FC<AcpEmptyPaneProps> = ({
   const openedSessions = agents.filter((item) => item.isActive || item.isStarting);
   const roles = useAgentRoles();
   const [selectedRoleId, setSelectedRoleId] = useState<string | null>(() => loadSelectedRoleId());
+  const [brokenAvatarUrls, setBrokenAvatarUrls] = useState<Record<string, boolean>>({});
   const [selectedProfiles, setSelectedProfiles] = useState<Record<string, string>>(() => loadSelectedProfiles());
   const [activeSessionsAgent, setActiveSessionsAgent] = useState<{ agent: AcpAgent; baseName: string } | null>(null);
   const [openedProjectFilter, setOpenedProjectFilter] = useState<string>('all');
@@ -215,7 +217,9 @@ export const AcpEmptyPane: React.FC<AcpEmptyPaneProps> = ({
               >
                 Default
               </button>
-              {roles.map((role) => (
+              {roles.map((role) => {
+                const safeRoleAvatar = sanitizeAvatarUrl(role.avatar);
+                return (
                 <button
                   key={role.id}
                   type="button"
@@ -225,12 +229,18 @@ export const AcpEmptyPane: React.FC<AcpEmptyPaneProps> = ({
                   onClick={() => handleSelectRole(role.id)}
                   title={role.description || role.instructions || role.name}
                 >
-                  {role.avatar && (
-                    <img src={role.avatar} alt="" className="acp-pane-role-pill-avatar" />
+                  {safeRoleAvatar && !brokenAvatarUrls[safeRoleAvatar] && (
+                    <img
+                      src={safeRoleAvatar}
+                      alt=""
+                      className="acp-pane-role-pill-avatar"
+                      onError={() => setBrokenAvatarUrls((prev) => (prev[safeRoleAvatar] ? prev : { ...prev, [safeRoleAvatar]: true }))}
+                    />
                   )}
                   <span>{role.name}</span>
                 </button>
-              ))}
+                );
+              })}
               {onOpenSettings && (
                 <button
                   type="button"
@@ -309,9 +319,15 @@ export const AcpEmptyPane: React.FC<AcpEmptyPaneProps> = ({
               return Array.from(groupsMap.values()).map((group) => {
                 const hasMultipleProfiles = group.profiles.length > 1;
                 const hasSingleProfileWithAccount = group.profiles.length === 1 && group.profiles[0].profileName !== 'Default';
+                const isRoleDefaultCard = Boolean(
+                  selectedRole?.defaultAgentId
+                  && group.profiles.some((p) => p.agent.id === selectedRole.defaultAgentId),
+                );
                 const selectedAgent = selectedProfiles[group.baseName]
                   ? group.profiles.find((p) => p.agent.id === selectedProfiles[group.baseName])?.agent || group.defaultAgent
-                  : group.defaultAgent;
+                  : isRoleDefaultCard && roleDefaultAgent
+                    ? roleDefaultAgent
+                    : group.defaultAgent;
 
                 const authorsLabel = selectedAgent.authors?.filter((author) => author.trim()).join(', ');
                 const baseLower = group.baseName.toLowerCase();
@@ -329,21 +345,13 @@ export const AcpEmptyPane: React.FC<AcpEmptyPaneProps> = ({
                   ? rawDescription.replace(/\s*\[Profile:[^\]]*\]/gi, '').trim()
                   : null;
 
-                const isRoleDefaultCard = Boolean(
-                  selectedRole?.defaultAgentId
-                  && group.profiles.some((p) => p.agent.id === selectedRole.defaultAgentId),
-                );
-                const launchAgent = isRoleDefaultCard && roleDefaultAgent && !selectedProfiles[group.baseName]
-                  ? roleDefaultAgent
-                  : selectedAgent;
-
                 return (
                   <div
                     key={group.baseName}
                     className={`acp-start-card ${isRoleDefaultCard ? 'is-role-default' : ''}`}
                     onClick={(event) => {
                       event.stopPropagation();
-                      startAgent(launchAgent);
+                      startAgent(selectedAgent);
                     }}
                     role="button"
                     tabIndex={0}
@@ -352,7 +360,7 @@ export const AcpEmptyPane: React.FC<AcpEmptyPaneProps> = ({
                       if (e.target !== e.currentTarget) return;
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
-                        startAgent(launchAgent);
+                        startAgent(selectedAgent);
                       }
                     }}
                     title={selectedProjectId

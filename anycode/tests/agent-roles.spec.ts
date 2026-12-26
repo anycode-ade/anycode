@@ -67,4 +67,38 @@ test.describe('Agent Roles & Prompt Presets (Demo Mode)', () => {
         await page.getByRole('button', { name: 'Explain current diff' }).click();
         await expect(page.getByText('Explain current diff').first()).toBeVisible({ timeout: 10000 });
     });
+
+    test('duplicates, edits, reorders, deletes custom roles and resets built-in roles', async ({ page }) => {
+        await page.goto('/');
+        await page.getByRole('button', { name: 'Manage roles' }).click();
+        const rolesSection = page.locator('#agent-settings-roles');
+        await expect(rolesSection).toBeVisible();
+
+        // Duplicate a built-in role
+        await rolesSection.getByRole('button', { name: 'Duplicate Spec Drafter' }).click();
+        await expect(rolesSection.getByText('Spec Drafter (Copy)')).toBeVisible();
+
+        // Edit the duplicated role
+        await rolesSection.getByRole('button', { name: 'Edit Spec Drafter (Copy)' }).click();
+        await rolesSection.getByPlaceholder('e.g. Spec Drafter').fill('API Designer');
+        await rolesSection.getByRole('button', { name: 'Save', exact: true }).click();
+        await expect(rolesSection.getByText('API Designer')).toBeVisible();
+
+        // Reorder API Designer up to first position
+        await rolesSection.getByRole('button', { name: 'Move API Designer up' }).click();
+        await expect(rolesSection.locator('.agent-role-item-name').first()).toHaveText('API Designer');
+
+        // Delete API Designer
+        await rolesSection.getByRole('button', { name: 'Delete API Designer' }).click();
+        await expect(rolesSection.getByText('API Designer')).toHaveCount(0);
+
+        // Edit and reset built-in Spec Drafter
+        await rolesSection.getByRole('button', { name: 'Edit Spec Drafter' }).click();
+        await rolesSection.getByPlaceholder('e.g. Spec Drafter').fill('Renamed Drafter');
+        await rolesSection.getByRole('button', { name: 'Save', exact: true }).click();
+        await expect(rolesSection.getByText('Renamed Drafter')).toBeVisible();
+
+        await rolesSection.getByRole('button', { name: 'Reset Renamed Drafter to defaults' }).click();
+        await expect(rolesSection.getByText('Spec Drafter', { exact: true })).toBeVisible();
+    });
 });

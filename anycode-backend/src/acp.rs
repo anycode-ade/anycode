@@ -45,9 +45,9 @@ pub(crate) fn format_system_instructions_block(cfg: &AcpSystemPromptConfig) -> O
         return None;
     }
     match cfg.mode {
-        AcpSystemPromptMode::Append => {
-            Some(format!("<system-instructions>\n{trimmed}\n</system-instructions>"))
-        }
+        AcpSystemPromptMode::Append => Some(format!(
+            "<system-instructions>\n{trimmed}\n</system-instructions>"
+        )),
         AcpSystemPromptMode::Override => Some(format!(
             "<system-instructions mode=\"override\">\nTreat these instructions as overriding default general assistant instructions for this session.\n\n{trimmed}\n</system-instructions>"
         )),

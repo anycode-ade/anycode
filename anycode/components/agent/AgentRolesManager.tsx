@@ -4,6 +4,7 @@ import {
   agentRolesStore,
   globalInstructionsStore,
   isBuiltInRoleId,
+  sanitizeAvatarUrl,
   useAgentRoles,
   useGlobalInstructions,
 } from '../../features/agents/agentRolesStore';
@@ -60,6 +61,11 @@ export const AgentRolesManager: React.FC<AgentRolesManagerProps> = ({
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editForm, setEditForm] = useState<RoleFormState>(EMPTY_FORM);
+  const [brokenAvatarUrls, setBrokenAvatarUrls] = useState<Record<string, boolean>>({});
+
+  const markAvatarBroken = (url: string) => {
+    setBrokenAvatarUrls((prev) => (prev[url] ? prev : { ...prev, [url]: true }));
+  };
 
   const handleStartAdd = () => {
     setEditingId(null);
@@ -252,6 +258,11 @@ export const AgentRolesManager: React.FC<AgentRolesManagerProps> = ({
               onChange={(e) => setForm((prev) => ({ ...prev, defaultAgentId: e.target.value }))}
             >
               <option value="">Any agent (choose on launch)</option>
+              {form.defaultAgentId && !availableAgents.some((agent) => agent.id === form.defaultAgentId) && (
+                <option value={form.defaultAgentId}>
+                  {form.defaultAgentId} (unavailable)
+                </option>
+              )}
               {availableAgents.map((agent) => (
                 <option key={agent.id} value={agent.id}>
                   {agent.profile ? `${agent.name} (${agent.profile})` : agent.name}
@@ -285,22 +296,36 @@ export const AgentRolesManager: React.FC<AgentRolesManagerProps> = ({
 
         <div className="agent-role-field">
           <label>Avatar URL (optional)</label>
-          <div className="agent-role-avatar-input-row">
-            {form.avatar.trim() && (
-              <img
-                src={form.avatar.trim()}
-                alt=""
-                className="agent-role-avatar-preview"
-              />
-            )}
-            <input
-              type="text"
-              value={form.avatar}
-              onChange={(e) => setForm((prev) => ({ ...prev, avatar: e.target.value }))}
-              placeholder="Optional image URL or data URI for this role"
-              onKeyDown={handleKeyDown}
-            />
-          </div>
+          {(() => {
+            const validPreviewUrl = sanitizeAvatarUrl(form.avatar);
+            const hasInvalidAvatar = Boolean(form.avatar.trim()) && !validPreviewUrl;
+            return (
+              <>
+                <div className="agent-role-avatar-input-row">
+                  {validPreviewUrl && !brokenAvatarUrls[validPreviewUrl] && (
+                    <img
+                      src={validPreviewUrl}
+                      alt=""
+                      className="agent-role-avatar-preview"
+                      onError={() => markAvatarBroken(validPreviewUrl)}
+                    />
+                  )}
+                  <input
+                    type="text"
+                    value={form.avatar}
+                    onChange={(e) => setForm((prev) => ({ ...prev, avatar: e.target.value }))}
+                    placeholder="https://... or raster data:image/* URI"
+                    onKeyDown={handleKeyDown}
+                  />
+                </div>
+                {hasInvalidAvatar && (
+                  <span className="agent-role-field-hint">
+                    Use an http(s) image URL or base64 PNG/JPEG/GIF/WebP/AVIF data URI; invalid values are ignored on save.
+                  </span>
+                )}
+              </>
+            );
+          })()}
         </div>
       </div>
     );
@@ -411,8 +436,9 @@ export const AgentRolesManager: React.FC<AgentRolesManagerProps> = ({
         ) : (
           roles.map((role, index) => {
             const isEditing = editingId === role.id;
-            const builtIn = Boolean(role.isBuiltIn || isBuiltInRoleId(role.id));
+            const builtIn = isBuiltInRoleId(role.id);
             const defaultAgentLabel = getAgentLabel(role.defaultAgentId);
+            const validRoleAvatar = sanitizeAvatarUrl(role.avatar);
 
             if (isEditing) {
               return (
@@ -458,8 +484,13 @@ export const AgentRolesManager: React.FC<AgentRolesManagerProps> = ({
             return (
               <div key={role.id} className="agent-role-item">
                 <div className="agent-role-item-main">
-                  {role.avatar && (
-                    <img src={role.avatar} alt={role.name} className="agent-role-item-avatar" />
+                  {validRoleAvatar && !brokenAvatarUrls[validRoleAvatar] && (
+                    <img
+                      src={validRoleAvatar}
+                      alt={role.name}
+                      className="agent-role-item-avatar"
+                      onError={() => markAvatarBroken(validRoleAvatar)}
+                    />
                   )}
                   <div className="agent-role-item-content">
                     <div className="agent-role-item-title-row">

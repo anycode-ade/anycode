@@ -10,11 +10,13 @@ import {
   globalInstructionsStore,
   loadSelectedRoleId,
   normalizeAgentRoles,
+  sanitizeAvatarUrl,
   sanitizeRoleSlug,
   saveSelectedRoleId,
   stripInjectedSystemInstructions,
   uniqueRoleId,
 } from './agentRolesStore';
+import { mergeChunkMessages } from '../../hooks/useAgents';
 
 const mockLocalStorage = (() => {
   let store: Record<string, string> = {};
@@ -261,5 +263,71 @@ describe('agentRolesStore', () => {
 
     saveSelectedRoleId(null);
     expect(loadSelectedRoleId()).toBeNull();
+  });
+
+  it('clears stale selectedRoleId when the selected role is deleted or reset out', () => {
+    const custom = agentRolesStore.add({ name: 'Temp Role', instructions: 'Temporary' });
+    saveSelectedRoleId(custom.id);
+    expect(loadSelectedRoleId()).toBe(custom.id);
+
+    agentRolesStore.remove(custom.id);
+    expect(loadSelectedRoleId()).toBeNull();
+  });
+
+  it('sanitizes avatar URLs and rejects unsafe schemes, relative paths, SVG, and oversized payloads', () => {
+    expect(sanitizeAvatarUrl('https://example.com/any.png')).toBe('https://example.com/any.png');
+    expect(sanitizeAvatarUrl('http://localhost:3000/a.webp')).toBe('http://localhost:3000/a.webp');
+    expect(sanitizeAvatarUrl('data:image/png;base64,iVBORw0KGgo=')).toBe('data:image/png;base64,iVBORw0KGgo=');
+
+    expect(sanitizeAvatarUrl('javascript:alert(1)')).toBeUndefined();
+    expect(sanitizeAvatarUrl('file:///etc/passwd')).toBeUndefined();
+    expect(sanitizeAvatarUrl('data:text/html;base64,PHNjcmlwdD4=')).toBeUndefined();
+    expect(sanitizeAvatarUrl('data:image/svg+xml;base64,PHN2Zz4=')).toBeUndefined();
+    expect(sanitizeAvatarUrl('/relative/path.png')).toBeUndefined();
+    expect(sanitizeAvatarUrl('h')).toBeUndefined();
+    expect(sanitizeAvatarUrl(`data:image/png;base64,${'A'.repeat(600 * 1024)}`)).toBeUndefined();
+  });
+
+  it('handles corrupt JSON, non-array payloads, and intentionally empty arrays in localStorage', () => {
+    mockLocalStorage.setItem(ACP_AGENT_ROLES_STORAGE_KEY, '{not valid json');
+    agentRolesStore.reloadFromStorage();
+    expect(agentRolesStore.get().map((r) => r.id)).toEqual([
+      'spec-drafter',
+      'implementer',
+      'pre-pr-reviewer',
+    ]);
+
+    mockLocalStorage.setItem(ACP_AGENT_ROLES_STORAGE_KEY, '{"bad":true}');
+    agentRolesStore.reloadFromStorage();
+    expect(agentRolesStore.get()).toHaveLength(3);
+
+    mockLocalStorage.setItem(ACP_AGENT_ROLES_STORAGE_KEY, '[]');
+    agentRolesStore.reloadFromStorage();
+    expect(agentRolesStore.get()).toEqual([]);
+  });
+
+  it('strips multi-chunk <system-instructions> blocks after merging user chunks and deduplicates live echo', () => {
+    // Multi-chunk replay splitting opening and closing tags
+    const replayed = mergeChunkMessages([
+      { role: 'user', content: '<system-instructions>\nAct as ', is_chunk: true },
+      { role: 'user', content: 'Spec Drafter\n</system-instructions>\n\nDraft ', is_chunk: true },
+      { role: 'user', content: 'spec 002', is_chunk: true },
+      { role: 'assistant', content: 'On it.', is_chunk: true },
+    ]);
+    expect(replayed).toEqual([
+      { role: 'user', content: 'Draft spec 002', is_chunk: undefined },
+      { role: 'assistant', content: 'On it.', is_chunk: undefined },
+    ]);
+
+    // Live finalized prompt followed by multi-chunk system-instructions block + echoed prompt
+    const liveWithEcho = mergeChunkMessages([
+      { role: 'user', content: 'Draft spec 002', checkpoint_id: 'cp-1' },
+      { role: 'user', content: '<system-instructions mode="override">\nRule', is_chunk: true },
+      { role: 'user', content: ' 1\n</system-instructions>', is_chunk: true },
+      { role: 'user', content: 'Draft spec 002', is_chunk: true },
+    ]);
+    expect(liveWithEcho).toEqual([
+      { role: 'user', content: 'Draft spec 002', checkpoint_id: 'cp-1' },
+    ]);
   });
 });
