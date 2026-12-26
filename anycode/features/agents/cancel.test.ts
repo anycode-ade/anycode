@@ -14,6 +14,7 @@ describe('ACP cancellation helpers', () => {
         role: 'tool_call',
         id: 'tc-completed',
         name: 'read_file',
+        arguments: {},
         status: 'in_progress',
       },
       {
@@ -25,12 +26,14 @@ describe('ACP cancellation helpers', () => {
         role: 'tool_call',
         id: 'tc-running',
         name: 'run_command',
+        arguments: {},
         status: 'in_progress',
       },
       {
         role: 'tool_call',
         id: 'tc-pending',
         name: 'edit_file',
+        arguments: {},
         status: 'pending',
       },
     ];
