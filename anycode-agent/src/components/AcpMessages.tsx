@@ -666,7 +666,8 @@ const AcpMessagesComponent: React.FC<AcpMessagesProps> = ({
     );
   }
 
-  const { start, end } = turnRange;
+  const start = Math.min(turnRange.start, turnCount);
+  const end = Math.min(turnRange.end, turnCount);
   const lastTurn = turnCount - 1;
   // The last turn is still streaming and holds the working avatar, so it stays mounted outside the window.
   const pinLastTurn = turnCount > 0 && end < turnCount;

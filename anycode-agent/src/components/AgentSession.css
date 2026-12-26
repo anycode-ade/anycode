@@ -183,6 +183,26 @@
     }
 }
 
+.acp-double-esc-hint {
+    position: absolute;
+    left: 50%;
+    bottom: 24px;
+    transform: translateX(-50%);
+    z-index: 12;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    line-height: 1.4;
+    white-space: nowrap;
+    pointer-events: none;
+    color: var(--text-color, #e0e0e0);
+    background: color-mix(in srgb, var(--background-color, #1e1e1e) 90%, transparent);
+    border: 1px solid var(--border-color, #3c3c3c);
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+}
+
 .acp-scroll-to-bottom-btn {
     position: absolute;
     right: 16px;
@@ -226,6 +246,10 @@
     .acp-search-bar {
         right: 10px;
         left: 10px;
+    }
+
+    .acp-double-esc-hint {
+        bottom: 20px;
     }
 
     .acp-scroll-to-bottom-btn {

@@ -65,3 +65,10 @@ export {
   SafeLocalStorage,
   defaultStorage,
 } from './utils/storage';
+export {
+  DoubleEscapeTracker,
+  DOUBLE_ESCAPE_WINDOW_MS,
+  type DoubleEscapeAction,
+  type DoubleEscapeKeyInput,
+  type DoubleEscapeContext,
+} from './utils/doubleEscape';

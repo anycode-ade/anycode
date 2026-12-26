@@ -24,6 +24,17 @@ import { selectionQuoteStore } from '../utils/selectionQuoteStore';
 import { useEvent } from '../utils/useEvent';
 import { AcpComponentsContext, type AcpCustomComponents } from '../slots';
 import { defaultStorage, type AcpStorage } from '../utils/storage';
+import { DoubleEscapeTracker, DOUBLE_ESCAPE_WINDOW_MS } from '../utils/doubleEscape';
+
+const hasBlockingOverlay = (root: HTMLElement | null): boolean => {
+  if (root?.querySelector('[role="listbox"], [role="menu"], [role="dialog"]')) {
+    return true;
+  }
+  if (typeof document !== 'undefined') {
+    return Boolean(document.querySelector('[aria-modal="true"], [role="menu"]'));
+  }
+  return false;
+};
 
 const loadItem = <T,>(storage: AcpStorage, key: string, fallback: T): T => {
   try {
@@ -490,6 +501,15 @@ const AgentSessionComponent: React.FC<AgentSessionProps> = ({
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const pointerInsideRef = useRef(false);
+  const doubleEscapeRef = useRef<DoubleEscapeTracker | null>(null);
+  const getDoubleEscapeTracker = () => {
+    if (!doubleEscapeRef.current) {
+      doubleEscapeRef.current = new DoubleEscapeTracker(DOUBLE_ESCAPE_WINDOW_MS);
+    }
+    return doubleEscapeRef.current;
+  };
+  const doubleEscapeHintTimerRef = useRef<number | null>(null);
+  const [doubleEscapeArmed, setDoubleEscapeArmed] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [currentSearchMatch, setCurrentSearchMatch] = useState(0);
@@ -601,6 +621,32 @@ const AgentSessionComponent: React.FC<AgentSessionProps> = ({
     searchInputRef.current?.select();
   }, [searchOpen]);
 
+  const resetDoubleEscape = useCallback(() => {
+    doubleEscapeRef.current?.reset();
+    if (doubleEscapeHintTimerRef.current !== null) {
+      window.clearTimeout(doubleEscapeHintTimerRef.current);
+      doubleEscapeHintTimerRef.current = null;
+    }
+    setDoubleEscapeArmed((prev) => (prev ? false : prev));
+  }, []);
+
+  useEffect(() => () => {
+    if (doubleEscapeHintTimerRef.current !== null) {
+      window.clearTimeout(doubleEscapeHintTimerRef.current);
+      doubleEscapeHintTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isProcessing || !isConnected || authRequired || searchOpen) {
+      resetDoubleEscape();
+    }
+  }, [isProcessing, isConnected, authRequired, searchOpen, resetDoubleEscape]);
+
+  useEffect(() => {
+    resetDoubleEscape();
+  }, [agentId, resetDoubleEscape]);
+
   useEffect(() => {
     const handleFindShortcut = (event: KeyboardEvent) => {
       const root = sessionRef.current;
@@ -617,13 +663,15 @@ const AgentSessionComponent: React.FC<AgentSessionProps> = ({
       if (event.key === 'Escape' && searchOpen && root?.contains(document.activeElement)) {
         event.preventDefault();
         event.stopPropagation();
+        resetDoubleEscape();
         closeSearch();
+        root.focus({ preventScroll: true });
       }
     };
 
     window.addEventListener('keydown', handleFindShortcut, true);
     return () => window.removeEventListener('keydown', handleFindShortcut, true);
-  }, [closeSearch, openSearch, searchOpen]);
+  }, [closeSearch, openSearch, resetDoubleEscape, searchOpen]);
 
   useEffect(() => {
     const clearHighlights = () => {
@@ -850,8 +898,54 @@ const AgentSessionComponent: React.FC<AgentSessionProps> = ({
   }, [agentId]);
 
   const handleCancel = useCallback(() => {
+    resetDoubleEscape();
     onCancelPrompt(agentId);
-  }, [agentId, onCancelPrompt]);
+  }, [agentId, onCancelPrompt, resetDoubleEscape]);
+
+  const handleSessionKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.target instanceof HTMLSelectElement) {
+      resetDoubleEscape();
+      return;
+    }
+
+    const tracker = getDoubleEscapeTracker();
+    const action = tracker.handleKeyDown(
+      {
+        key: event.key,
+        repeat: event.repeat,
+        defaultPrevented: event.defaultPrevented || event.nativeEvent.defaultPrevented,
+        metaKey: event.metaKey,
+        ctrlKey: event.ctrlKey,
+        altKey: event.altKey,
+        shiftKey: event.shiftKey,
+        isComposing: event.nativeEvent.isComposing,
+        keyCode: event.keyCode,
+      },
+      {
+        isProcessing: isProcessing && !isStarting,
+        isConnected: isConnected && !authRequired,
+        hasOpenOverlay: searchOpen || hasBlockingOverlay(sessionRef.current),
+      },
+      performance.now(),
+    );
+
+    if (action === 'armed') {
+      setDoubleEscapeArmed(true);
+      if (doubleEscapeHintTimerRef.current !== null) {
+        window.clearTimeout(doubleEscapeHintTimerRef.current);
+      }
+      doubleEscapeHintTimerRef.current = window.setTimeout(() => {
+        doubleEscapeHintTimerRef.current = null;
+        doubleEscapeRef.current?.reset();
+        setDoubleEscapeArmed(false);
+      }, DOUBLE_ESCAPE_WINDOW_MS);
+    } else if (action === 'triggered') {
+      event.preventDefault();
+      handleCancel();
+    } else if (action === 'reset') {
+      resetDoubleEscape();
+    }
+  }, [authRequired, handleCancel, isConnected, isProcessing, isStarting, resetDoubleEscape, searchOpen]);
 
   const handleCloseAgent = useCallback(() => {
     if (isClosing) return;
@@ -877,6 +971,8 @@ const AgentSessionComponent: React.FC<AgentSessionProps> = ({
       <div
         ref={sessionRef}
         className={`acp-session ${isClosing ? 'is-closing' : ''}`}
+        tabIndex={-1}
+        onKeyDown={handleSessionKeyDown}
         onMouseDown={onFocusPane}
         onMouseEnter={() => { pointerInsideRef.current = true; }}
         onMouseLeave={() => { pointerInsideRef.current = false; }}
@@ -1083,6 +1179,11 @@ const AgentSessionComponent: React.FC<AgentSessionProps> = ({
             />
           </div>
         </div>
+        {doubleEscapeArmed && isProcessing && (
+          <div className="acp-double-esc-hint" role="status" aria-live="polite">
+            Press Esc again to stop
+          </div>
+        )}
         {!autoScrollEnabled && (
           <button
             className={`acp-scroll-to-bottom-btn${workingAvatarOffscreen ? ' acp-scroll-to-bottom-btn-pulse' : ''}`}
