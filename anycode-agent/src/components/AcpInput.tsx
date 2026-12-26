@@ -1082,7 +1082,7 @@ const AcpInputComponent: React.FC<AcpInputProps> = ({
           onClick={onCancel}
           disabled={!isConnected}
           aria-label="Cancel prompt"
-          title="Cancel prompt"
+          title="Cancel prompt (Esc ×2)"
         >
           <AcpIcons.Cancel />
         </button>
