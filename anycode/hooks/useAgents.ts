@@ -23,6 +23,7 @@ import {
     type AcpToolResultMessage,
     type AcpToolUpdateMessage,
     type AcpUserMessage,
+    type AgentRole,
 } from '../types';
 import {
     onAgentsUpdated,
@@ -32,6 +33,13 @@ import {
 } from '../agents';
 import { loadReadMessageCounts, saveReadMessageCounts } from '../storage';
 import { toolOutputCache } from '../features/agents/toolOutputCache';
+import {
+    agentRolesStore,
+    composeSystemPrompt,
+    findMatchingSelectOption,
+    globalInstructionsStore,
+    stripInjectedSystemInstructions,
+} from '../features/agents/agentRolesStore';
 import { generateUUID } from '../utils';
 
 const MESSAGE_FLUSH_MS = 25;
@@ -200,9 +208,15 @@ const projectRawUpdate = (rawMessage: AcpRawUpdateMessage): AcpMessage[] => {
 
     if ((kind === 'user_message_chunk') && payload) {
         // User chunks are emitted by ACP while replaying a loaded/resumed session.
-        // For a live prompt the backend already adds the complete user message to
-        // history, so handleAcpMessageImmediate de-duplicates that case.
-        return contentBlockToMessages(payload.content, 'user');
+        // Strip fallback <system-instructions> blocks so replayed chats stay clean,
+        // and let handleAcpMessageImmediate de-duplicate live prompts.
+        const projected = contentBlockToMessages(payload.content, 'user');
+        return projected.flatMap((msg): AcpMessage[] => {
+            if (msg.role !== 'user') return [msg];
+            const cleaned = stripInjectedSystemInstructions(msg.content);
+            if (!cleaned.trim()) return [];
+            return [{ ...msg, content: cleaned }];
+        });
     }
 
     if ((kind === 'agent_thought_chunk') && payload) {
@@ -355,6 +369,12 @@ export const useAgents = ({
     const acpSessionsRef = useRef<Map<string, AcpSession>>(new Map());
     const closedAgentIdsRef = useRef<Set<string>>(new Set());
     const cancellingAgentIdsRef = useRef<Set<string>>(new Set());
+    const pendingRoleDefaultsRef = useRef<Map<string, {
+        model?: string;
+        reasoning?: string;
+        appliedModel: boolean;
+        appliedReasoning: boolean;
+    }>>(new Map());
     const pendingEventsRef = useRef<PendingAcpEvent[]>([]);
     const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -469,6 +489,7 @@ export const useAgents = ({
 
     const removeAgentFromSessions = useCallback((agentId: string, wasSelected: boolean) => {
         cancellingAgentIdsRef.current.delete(agentId);
+        pendingRoleDefaultsRef.current.delete(agentId);
         setAcpSessions((prev) => {
             const newSessions = new Map(prev);
             const sessionToRemove = newSessions.get(agentId);
@@ -497,6 +518,7 @@ export const useAgents = ({
                 if (session.projectId === projectId) {
                     closedAgentIdsRef.current.add(agentId);
                     cancellingAgentIdsRef.current.delete(agentId);
+                    pendingRoleDefaultsRef.current.delete(agentId);
                     next.delete(agentId);
                 }
             }
@@ -560,6 +582,52 @@ export const useAgents = ({
         return merged;
     };
     
+    const applyPendingRoleDefaults = useCallback((
+        agentId: string,
+        modelSelector?: Omit<AcpModelSelectorMessage, 'role'>,
+        reasoningSelector?: Omit<AcpReasoningSelectorMessage, 'role'>,
+    ) => {
+        const pending = pendingRoleDefaultsRef.current.get(agentId);
+        if (!pending || !wsRef.current || !isConnected) return;
+
+        if (modelSelector && !pending.appliedModel) {
+            pending.appliedModel = true;
+            const matched = findMatchingSelectOption(modelSelector.options, pending.model);
+            if (matched && matched.value !== modelSelector.current_value) {
+                wsRef.current.emit('acp:set_model', {
+                    agent_id: agentId,
+                    option: matched,
+                }, (response: any) => {
+                    if (!response?.success) {
+                        console.warn('Failed to apply role default model:', response?.error);
+                    }
+                });
+            }
+        }
+
+        if (reasoningSelector && !pending.appliedReasoning) {
+            pending.appliedReasoning = true;
+            const matched = findMatchingSelectOption(reasoningSelector.options, pending.reasoning);
+            if (matched && matched.value !== reasoningSelector.current_value) {
+                wsRef.current.emit('acp:set_reasoning', {
+                    agent_id: agentId,
+                    option: matched,
+                }, (response: any) => {
+                    if (!response?.success) {
+                        console.warn('Failed to apply role default reasoning:', response?.error);
+                    }
+                });
+            }
+        }
+
+        if (
+            (pending.appliedModel || !pending.model)
+            && (pending.appliedReasoning || !pending.reasoning)
+        ) {
+            pendingRoleDefaultsRef.current.delete(agentId);
+        }
+    }, [wsRef, isConnected]);
+
     const handleAcpMessageImmediate = useCallback((data: { agent_id: string; item: AcpMessage }) => {
         if (data.item.role === 'prompt_state') {
             const promptState = data.item as AcpPromptStateMessage;
@@ -604,43 +672,41 @@ export const useAgents = ({
 
         if (data.item.role === 'session_model_selector') {
             const selector = data.item as AcpModelSelectorMessage;
+            const selectorState = {
+                current_value: selector.current_value,
+                options: selector.options,
+            };
             updateSession(data.agent_id, (existing) => existing ? {
                 ...existing,
-                modelSelector: {
-                    current_value: selector.current_value,
-                    options: selector.options,
-                },
+                modelSelector: selectorState,
             } : {
                 agentId: data.agent_id,
                 agentName: '',
                 messages: [],
                 isActive: true,
-                modelSelector: {
-                    current_value: selector.current_value,
-                    options: selector.options,
-                },
+                modelSelector: selectorState,
             });
+            applyPendingRoleDefaults(data.agent_id, selectorState, undefined);
             return;
         }
 
         if (data.item.role === 'session_reasoning_selector') {
             const selector = data.item as AcpReasoningSelectorMessage;
+            const selectorState = {
+                current_value: selector.current_value,
+                options: selector.options,
+            };
             updateSession(data.agent_id, (existing) => existing ? {
                 ...existing,
-                reasoningSelector: {
-                    current_value: selector.current_value,
-                    options: selector.options,
-                },
+                reasoningSelector: selectorState,
             } : {
                 agentId: data.agent_id,
                 agentName: '',
                 messages: [],
                 isActive: true,
-                reasoningSelector: {
-                    current_value: selector.current_value,
-                    options: selector.options,
-                },
+                reasoningSelector: selectorState,
             });
+            applyPendingRoleDefaults(data.agent_id, undefined, selectorState);
             return;
         }
 
@@ -848,7 +914,7 @@ export const useAgents = ({
                 messages: [...existing.messages, messageToAdd],
             };
         });
-    }, [updateSession]);
+    }, [updateSession, applyPendingRoleDefaults]);
 
     const flushPendingAcpMessages = useCallback(() => {
         if (flushTimerRef.current) {
@@ -944,7 +1010,12 @@ export const useAgents = ({
             } : undefined,
             availableCommands: availableCommandsMsg?.commands,
         });
-    }, [flushPendingAcpMessages, updateSession]);
+        applyPendingRoleDefaults(
+            data.agent_id,
+            modelSelector ? { current_value: modelSelector.current_value, options: modelSelector.options } : undefined,
+            reasoningSelector ? { current_value: reasoningSelector.current_value, options: reasoningSelector.options } : undefined,
+        );
+    }, [flushPendingAcpMessages, updateSession, applyPendingRoleDefaults]);
 
     const handleAcpQueue = useCallback((data: { agent_id: string; queue: AcpQueuedMessage[] }) => {
         updateSession(data.agent_id, (existing) => {
@@ -1002,11 +1073,17 @@ export const useAgents = ({
                 activeAgents.forEach((agent: any) => {
                     closedAgentIdsRef.current.delete(agent.id);
                     const existing = newSessions.get(agent.id);
+                    const roleId = agent.role_id ?? existing?.roleId;
+                    const roleName = agent.role_name ?? existing?.roleName;
+                    const roleAvatar = roleId ? agentRolesStore.getById(roleId)?.avatar : undefined;
                     if (existing) {
                         newSessions.set(agent.id, {
                             ...existing,
                             sessionId: agent.session_id ?? existing.sessionId,
                             projectId: agent.project_id ?? existing.projectId,
+                            roleId,
+                            roleName,
+                            avatar: existing.avatar ?? roleAvatar,
                             isActive: true,
                             isProcessing: Boolean(agent.is_processing),
                             queue: agent.queue ?? existing.queue,
@@ -1015,6 +1092,9 @@ export const useAgents = ({
                         newSessions.set(agent.id, {
                             agentId: agent.id,
                             agentName: agent.name,
+                            roleId,
+                            roleName,
+                            avatar: roleAvatar,
                             sessionId: agent.session_id,
                             projectId: agent.project_id,
                             messages: [],
@@ -1053,13 +1133,33 @@ export const useAgents = ({
         });
     }, [wsRef, isConnected, selectedAgentId]);
 
-    const startAgent = useCallback((agent: AcpAgent | undefined, options?: { resumeSessionId?: string; projectId?: string }) => {
+    const startAgent = useCallback((
+        agent: AcpAgent | undefined,
+        options?: { resumeSessionId?: string; projectId?: string; role?: AgentRole | null },
+    ) => {
         if (!agent || !wsRef.current || !isConnected) return null;
         const targetProjectId = options?.projectId ?? projectId ?? undefined;
+        const role = options?.role ?? null;
+        const systemPrompt = options?.resumeSessionId
+            ? null
+            : composeSystemPrompt(globalInstructionsStore.get(), role);
 
         const { id, name, command, args, env, profile } = agent;
         const aid = generateAgentId(id);
         closedAgentIdsRef.current.delete(aid);
+
+        if (!options?.resumeSessionId && (role?.defaultModel || role?.defaultReasoning)) {
+            pendingRoleDefaultsRef.current.set(aid, {
+                model: role.defaultModel,
+                reasoning: role.defaultReasoning,
+                appliedModel: !role.defaultModel,
+                appliedReasoning: !role.defaultReasoning,
+            });
+        } else {
+            pendingRoleDefaultsRef.current.delete(aid);
+        }
+
+        const effectiveAvatar = role?.avatar ?? agent.avatar;
 
         // Optimistically create session with isStarting: true
         setAcpSessions((prev) => {
@@ -1072,6 +1172,9 @@ export const useAgents = ({
                 agentConfigId: id,
                 projectId: targetProjectId,
                 profile,
+                avatar: effectiveAvatar,
+                roleId: role?.id,
+                roleName: role?.name,
                 messages: existing?.messages ?? [],
                 isActive: false,
                 isStarting: true,
@@ -1090,6 +1193,9 @@ export const useAgents = ({
             env: env ?? {},
             resume_session_id: options?.resumeSessionId ?? null,
             project_id: targetProjectId ?? null,
+            role_id: role?.id ?? null,
+            role_name: role?.name ?? null,
+            system_prompt: systemPrompt,
         }, (response: any) => {
             if (response.success) {
                 setAcpSessions((prev) => {
@@ -1102,6 +1208,9 @@ export const useAgents = ({
                         agentConfigId: id,
                         projectId: response.project_id ?? targetProjectId,
                         profile,
+                        avatar: existing?.avatar ?? effectiveAvatar,
+                        roleId: existing?.roleId ?? role?.id,
+                        roleName: existing?.roleName ?? role?.name,
                         sessionId: response.session_id,
                         messages: existing?.messages ?? [],
                         isActive: true,
@@ -1117,6 +1226,7 @@ export const useAgents = ({
                 setSelectedAgentId(aid);
                 onAgentStarted?.();
             } else {
+                pendingRoleDefaultsRef.current.delete(aid);
                 const errorMessage = response.error || `Failed to start agent ${aid}`;
                 setAcpSessions((prev) => {
                     const newSessions = new Map(prev);
@@ -1509,6 +1619,7 @@ export const useAgents = ({
         agentCounterRef.current.clear();
         closedAgentIdsRef.current.clear();
         cancellingAgentIdsRef.current.clear();
+        pendingRoleDefaultsRef.current.clear();
         pendingEventsRef.current = [];
         toolOutputCache.clear();
         if (flushTimerRef.current) {

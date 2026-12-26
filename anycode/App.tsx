@@ -10,7 +10,7 @@ import {
     ensureDefaultAgents,
     updateAgents,
 } from './agents';
-import { AcpAgent, type SearchMatch } from './types';
+import { AcpAgent, type AgentRole, type SearchMatch } from './types';
 import './App.css';
 import {
     saveItem,
@@ -1189,8 +1189,8 @@ const App: React.FC<AppProps> = ({ initialWorkspace }) => {
         };
     }, [handleGlobalKeyDown]);
 
-    const handleStartSpecificAgent = useCallback((agent: AcpAgent, projectId?: string) => {
-        return agents.startAgent(agent, { projectId });
+    const handleStartSpecificAgent = useCallback((agent: AcpAgent, projectId?: string, role?: AgentRole | null) => {
+        return agents.startAgent(agent, { projectId, role });
     }, [agents.startAgent]);
     const handleOpenAgentSettings = useCallback(() => {
         ensureDefaultAgents();

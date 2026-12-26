@@ -150,6 +150,26 @@ export interface AcpAgent {
     profileEnv?: Record<string, string>;
 }
 
+export type AgentPromptMode = 'append' | 'override';
+
+export interface AgentRole {
+    id: string;
+    name: string;
+    description?: string;
+    instructions: string;
+    promptMode: AgentPromptMode;
+    defaultAgentId?: string;
+    defaultModel?: string;
+    defaultReasoning?: string;
+    avatar?: string;
+    isBuiltIn?: boolean;
+}
+
+export interface AgentSystemPromptConfig {
+    text: string;
+    mode: AgentPromptMode;
+}
+
 export interface AcpRegistryNpxDistribution {
     package: string;
     args?: string[];

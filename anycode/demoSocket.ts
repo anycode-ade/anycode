@@ -329,6 +329,8 @@ interface DemoRunningAgent {
     name: string;
     session_id: string;
     project_id: string | null;
+    role_id?: string | null;
+    role_name?: string | null;
 }
 
 export class DemoSocket {
@@ -1048,6 +1050,8 @@ export class DemoSocket {
                     name: agentName,
                     session_id: sessionId,
                     project_id: payload?.project_id ?? null,
+                    role_id: payload?.role_id ?? null,
+                    role_name: payload?.role_name ?? null,
                 });
                 callback?.({
                     status: 'ok',
@@ -1059,6 +1063,33 @@ export class DemoSocket {
                     // Like the backend: a resumed session replays its stored history after the start ack.
                     setTimeout(() => {
                         this.emitLocal('acp:history', { agent_id: agentId, history: buildDemoResumeHistory() });
+                    }, 0);
+                } else {
+                    setTimeout(() => {
+                        this.emitLocal('acp:message', {
+                            agent_id: agentId,
+                            item: {
+                                role: 'session_model_selector',
+                                current_value: 'claude-sonnet-4',
+                                options: [
+                                    { config_id: 'model', value: 'claude-sonnet-4', name: 'Claude Sonnet 4' },
+                                    { config_id: 'model', value: 'claude-opus-4', name: 'Claude Opus 4' },
+                                    { config_id: 'model', value: 'gpt-5', name: 'GPT-5' },
+                                ],
+                            },
+                        });
+                        this.emitLocal('acp:message', {
+                            agent_id: agentId,
+                            item: {
+                                role: 'session_reasoning_selector',
+                                current_value: 'medium',
+                                options: [
+                                    { config_id: 'reasoning', value: 'low', name: 'Low' },
+                                    { config_id: 'reasoning', value: 'medium', name: 'Medium' },
+                                    { config_id: 'reasoning', value: 'high', name: 'High' },
+                                ],
+                            },
+                        });
                     }, 0);
                 }
                 break;
@@ -1336,9 +1367,45 @@ export class DemoSocket {
                 break;
             }
 
-            case 'acp:undo':
-            case 'acp:set_model':
+            case 'acp:undo': {
+                callback?.({ status: 'ok', success: true });
+                break;
+            }
+
+            case 'acp:set_model': {
+                if (payload?.agent_id && payload?.option?.value) {
+                    this.emitLocal('acp:message', {
+                        agent_id: payload.agent_id,
+                        item: {
+                            role: 'session_model_selector',
+                            current_value: payload.option.value,
+                            options: [
+                                { config_id: 'model', value: 'claude-sonnet-4', name: 'Claude Sonnet 4' },
+                                { config_id: 'model', value: 'claude-opus-4', name: 'Claude Opus 4' },
+                                { config_id: 'model', value: 'gpt-5', name: 'GPT-5' },
+                            ],
+                        },
+                    });
+                }
+                callback?.({ status: 'ok', success: true });
+                break;
+            }
+
             case 'acp:set_reasoning': {
+                if (payload?.agent_id && payload?.option?.value) {
+                    this.emitLocal('acp:message', {
+                        agent_id: payload.agent_id,
+                        item: {
+                            role: 'session_reasoning_selector',
+                            current_value: payload.option.value,
+                            options: [
+                                { config_id: 'reasoning', value: 'low', name: 'Low' },
+                                { config_id: 'reasoning', value: 'medium', name: 'Medium' },
+                                { config_id: 'reasoning', value: 'high', name: 'High' },
+                            ],
+                        },
+                    });
+                }
                 callback?.({ status: 'ok', success: true });
                 break;
             }

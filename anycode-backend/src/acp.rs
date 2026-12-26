@@ -24,6 +24,46 @@ use tokio::sync::{Notify, RwLock, broadcast, mpsc, oneshot, watch};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tracing::{debug, error, info, warn};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpSystemPromptMode {
+    #[default]
+    Append,
+    Override,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AcpSystemPromptConfig {
+    pub text: String,
+    pub mode: AcpSystemPromptMode,
+}
+
+pub(crate) fn format_system_instructions_block(cfg: &AcpSystemPromptConfig) -> Option<String> {
+    let trimmed = cfg.text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match cfg.mode {
+        AcpSystemPromptMode::Append => {
+            Some(format!("<system-instructions>\n{trimmed}\n</system-instructions>"))
+        }
+        AcpSystemPromptMode::Override => Some(format!(
+            "<system-instructions mode=\"override\">\nTreat these instructions as overriding default general assistant instructions for this session.\n\n{trimmed}\n</system-instructions>"
+        )),
+    }
+}
+
+pub(crate) fn prepend_system_instructions(
+    cfg: &AcpSystemPromptConfig,
+    mut blocks: Vec<acp::ContentBlock>,
+) -> Vec<acp::ContentBlock> {
+    if let Some(wrapped) = format_system_instructions_block(cfg) {
+        blocks.insert(0, acp::ContentBlock::from(wrapped));
+    }
+    blocks
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcpUserMessage {
     pub content: String,
@@ -688,6 +728,7 @@ pub struct SessionBootstrap {
     pub model_selector: Option<AcpModelSelector>,
     pub reasoning_selector: Option<AcpReasoningSelector>,
     pub prompt_capabilities: acp::PromptCapabilities,
+    pub was_restored: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -756,6 +797,8 @@ fn set_processing_state(
 pub struct AcpAgent {
     agent_id: String,
     agent_name: String,
+    role_id: Option<String>,
+    role_name: Option<String>,
     connection: Option<ConnectionTo<agent_client_protocol::Agent>>,
     session_id: Option<acp::SessionId>,
     started: bool,
@@ -806,6 +849,8 @@ impl AcpAgent {
         Self {
             agent_id,
             agent_name,
+            role_id: None,
+            role_name: None,
             connection: None,
             session_id: None,
             started: false,
@@ -851,6 +896,19 @@ impl AcpAgent {
         self.session_id = Some(session_id);
     }
 
+    pub fn set_role(&mut self, role_id: Option<String>, role_name: Option<String>) {
+        self.role_id = role_id;
+        self.role_name = role_name;
+    }
+
+    pub fn role_id(&self) -> Option<&str> {
+        self.role_id.as_deref()
+    }
+
+    pub fn role_name(&self) -> Option<&str> {
+        self.role_name.as_deref()
+    }
+
     #[cfg(test)]
     pub fn init_message_sender_for_test(&mut self) -> broadcast::Receiver<AcpMessage> {
         let (tx, rx) = broadcast::channel(100);
@@ -871,6 +929,7 @@ impl AcpAgent {
         args: &[String],
         env: Option<HashMap<String, String>>,
         resume_session_id: Option<String>,
+        system_prompt: Option<AcpSystemPromptConfig>,
     ) -> Result<AcpStartOutcome> {
         // Setup channels
         let (history_tx, _) = broadcast::channel::<AcpMessage>(1000);
@@ -951,6 +1010,7 @@ impl AcpAgent {
                             auth_rx,
                             bootstrap_tx,
                             resume_session_id,
+                            system_prompt,
                             acp_db_clone,
                             project_root_clone,
                             terminal_manager_clone,
@@ -1106,6 +1166,7 @@ impl AcpAgent {
         mut auth_rx: mpsc::Receiver<(String, oneshot::Sender<Result<SessionBootstrap>>)>,
         bootstrap_tx: oneshot::Sender<Result<SessionBootstrapOutcome>>,
         resume_session_id: Option<String>,
+        system_prompt: Option<AcpSystemPromptConfig>,
         acp_db: Option<Arc<crate::acp_db::AcpDb>>,
         project_root: PathBuf,
         terminal_manager: Arc<crate::acp_terminal::AcpTerminalManager>,
@@ -1325,6 +1386,12 @@ impl AcpAgent {
                 )
                 .await;
 
+                let mut pending_system_prompt = if bootstrap.was_restored {
+                    None
+                } else {
+                    system_prompt
+                };
+
                 Self::run_prompt_loop(
                     &conn,
                     &agent_id,
@@ -1340,6 +1407,7 @@ impl AcpAgent {
                     queue_paused,
                     bootstrap.session_id,
                     bootstrap.prompt_capabilities,
+                    &mut pending_system_prompt,
                     &mut config_rx,
                     &mut cancel_rx,
                     terminal_manager,
@@ -1444,6 +1512,7 @@ impl AcpAgent {
             match Self::restore_session(conn, resume_session_id, &cwd).await? {
                 RestoreSessionOutcome::Restored(mut bootstrap) => {
                     bootstrap.prompt_capabilities = prompt_capabilities;
+                    bootstrap.was_restored = true;
                     info!("Session restored for agent {}: {}", agent_id, bootstrap.session_id);
                     return Ok(SessionBootstrapOutcome::Ready(bootstrap));
                 }
@@ -1559,6 +1628,7 @@ impl AcpAgent {
             model_selector: Self::parse_model_selector(config_options),
             reasoning_selector: Self::parse_reasoning_selector(config_options),
             prompt_capabilities: acp::PromptCapabilities::new(),
+            was_restored: false,
         })
     }
 
@@ -1727,6 +1797,7 @@ impl AcpAgent {
         queue_paused: Arc<AtomicBool>,
         session_id: acp::SessionId,
         prompt_capabilities: acp::PromptCapabilities,
+        pending_system_prompt: &mut Option<AcpSystemPromptConfig>,
         config_rx: &mut mpsc::Receiver<PendingConfigUpdate>,
         cancel_rx: &mut mpsc::Receiver<()>,
         terminal_manager: Arc<crate::acp_terminal::AcpTerminalManager>,
@@ -1822,6 +1893,7 @@ impl AcpAgent {
                     queued_item.prompt,
                     queued_item.attachments,
                     &prompt_capabilities,
+                    pending_system_prompt,
                     cancel_rx,
                     &terminal_manager,
                     &shutdown_sender,
@@ -1895,6 +1967,7 @@ impl AcpAgent {
         prompt: String,
         attachments: Vec<AcpPromptAttachment>,
         prompt_capabilities: &acp::PromptCapabilities,
+        pending_system_prompt: &mut Option<AcpSystemPromptConfig>,
         cancel_rx: &mut mpsc::Receiver<()>,
         terminal_manager: &Arc<crate::acp_terminal::AcpTerminalManager>,
         shutdown_sender: &Arc<tokio::sync::Mutex<Option<mpsc::Sender<oneshot::Sender<()>>>>>,
@@ -1907,7 +1980,10 @@ impl AcpAgent {
             return PromptTurnOutcome::Finished;
         }
 
-        let blocks = Self::prepare_prompt_blocks(prompt, attachments, prompt_capabilities);
+        let mut blocks = Self::prepare_prompt_blocks(prompt, attachments, prompt_capabilities);
+        if let Some(sys_prompt) = pending_system_prompt.take() {
+            blocks = prepend_system_instructions(&sys_prompt, blocks);
+        }
         let prompt_request = acp::PromptRequest::new(session_id.clone(), blocks);
 
         // Send the prompt request and keep its request ID so Stop can send both
@@ -2635,6 +2711,9 @@ impl AcpManager {
         env: Option<HashMap<String, String>>,
         resume_session_id: Option<String>,
         project_root: PathBuf,
+        role_id: Option<String>,
+        role_name: Option<String>,
+        system_prompt: Option<AcpSystemPromptConfig>,
     ) -> Result<AcpStartOutcome> {
         if self.agents.contains_key(&agent_id) {
             return Err(anyhow::anyhow!("Agent {} already running", agent_id));
@@ -2647,12 +2726,15 @@ impl AcpManager {
             self.fs_sender.clone(),
             self.acp_db.clone(),
         );
+        agent.set_role(role_id, role_name);
 
         info!(
             "Starting ACP agent {} with command: {} {:?}, env: {:?}",
             agent_id, cmd, args, env
         );
-        let outcome = agent.start(cmd, args, env, resume_session_id).await?;
+        let outcome = agent
+            .start(cmd, args, env, resume_session_id, system_prompt)
+            .await?;
 
         self.agents.insert(agent_id, agent);
 
@@ -2772,6 +2854,18 @@ impl AcpManager {
 
     pub fn get_agent_session_id(&self, agent_id: &str) -> Option<String> {
         self.agents.get(agent_id).and_then(AcpAgent::session_id)
+    }
+
+    pub fn get_agent_role(&self, agent_id: &str) -> (Option<String>, Option<String>) {
+        self.agents
+            .get(agent_id)
+            .map(|agent| {
+                (
+                    agent.role_id().map(str::to_string),
+                    agent.role_name().map(str::to_string),
+                )
+            })
+            .unwrap_or((None, None))
     }
 
     pub async fn list_sessions(
@@ -3074,7 +3168,7 @@ for raw_line in sys.stdin:
             "cooperative".to_string(),
             log_path.to_string_lossy().to_string(),
         ];
-        agent.start("python3", &args, None, None).await.unwrap();
+        agent.start("python3", &args, None, None, None).await.unwrap();
 
         agent.send_prompt("long task".to_string(), vec![]).await.unwrap();
         assert!(
@@ -3148,7 +3242,7 @@ for raw_line in sys.stdin:
             log_path.to_string_lossy().to_string(),
             heartbeat_path.to_string_lossy().to_string(),
         ];
-        agent.start("python3", &args, None, None).await.unwrap();
+        agent.start("python3", &args, None, None, None).await.unwrap();
 
         agent.send_prompt("stuck task".to_string(), vec![]).await.unwrap();
         assert!(
@@ -3221,7 +3315,7 @@ for raw_line in sys.stdin:
             "terminal_wait".to_string(),
             log_path.to_string_lossy().to_string(),
         ];
-        agent.start("python3", &args, None, None).await.unwrap();
+        agent.start("python3", &args, None, None, None).await.unwrap();
 
         agent.send_prompt("run slow command".to_string(), vec![]).await.unwrap();
         assert!(
@@ -3257,6 +3351,66 @@ for raw_line in sys.stdin:
         );
 
         agent.stop().await;
+    }
+}
+
+#[cfg(test)]
+mod system_prompt_tests {
+    use super::{
+        AcpSystemPromptConfig, AcpSystemPromptMode, acp, format_system_instructions_block,
+        prepend_system_instructions,
+    };
+
+    #[test]
+    fn format_system_instructions_handles_empty_append_and_override() {
+        let empty = AcpSystemPromptConfig {
+            text: "   \n\t ".to_string(),
+            mode: AcpSystemPromptMode::Append,
+        };
+        assert_eq!(format_system_instructions_block(&empty), None);
+
+        let append_cfg = AcpSystemPromptConfig {
+            text: "  Follow AGENTS.md  ".to_string(),
+            mode: AcpSystemPromptMode::Append,
+        };
+        assert_eq!(
+            format_system_instructions_block(&append_cfg).as_deref(),
+            Some("<system-instructions>\nFollow AGENTS.md\n</system-instructions>")
+        );
+
+        let override_cfg = AcpSystemPromptConfig {
+            text: "Only review diffs".to_string(),
+            mode: AcpSystemPromptMode::Override,
+        };
+        let formatted = format_system_instructions_block(&override_cfg).expect("override block");
+        assert!(formatted.starts_with("<system-instructions mode=\"override\">"));
+        assert!(formatted.contains("Only review diffs"));
+        assert!(formatted.ends_with("</system-instructions>"));
+    }
+
+    #[test]
+    fn prepend_system_instructions_inserts_before_user_prompt_block() {
+        let cfg = AcpSystemPromptConfig {
+            text: "Act as Spec Drafter".to_string(),
+            mode: AcpSystemPromptMode::Append,
+        };
+        let blocks = prepend_system_instructions(&cfg, vec![acp::ContentBlock::from("Draft spec")]);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(
+            blocks[0],
+            acp::ContentBlock::from(
+                "<system-instructions>\nAct as Spec Drafter\n</system-instructions>"
+            )
+        );
+        assert_eq!(blocks[1], acp::ContentBlock::from("Draft spec"));
+
+        let empty = AcpSystemPromptConfig {
+            text: "   ".to_string(),
+            mode: AcpSystemPromptMode::Override,
+        };
+        let unchanged =
+            prepend_system_instructions(&empty, vec![acp::ContentBlock::from("hello")]);
+        assert_eq!(unchanged, vec![acp::ContentBlock::from("hello")]);
     }
 }
 
