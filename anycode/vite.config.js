@@ -91,7 +91,7 @@ export default defineConfig(({ mode }) => {
       },
     },
     test: {
-      exclude: ["tests/**", "node_modules/**"],
+      exclude: ["tests/**", "tests-backend/**", "node_modules/**"],
     },
   };
 });

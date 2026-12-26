@@ -341,6 +341,30 @@ export class DemoSocket {
     private terminalCurrentDir: string = '.';
     private agentNames: Map<string, string> = new Map();
     private runningAgents: Map<string, DemoRunningAgent> = new Map();
+    private agentTimers: Map<string, Set<ReturnType<typeof setTimeout>>> = new Map();
+
+    private scheduleAgentTimer(agentId: string, fn: () => void, delayMs: number): void {
+        let timers = this.agentTimers.get(agentId);
+        if (!timers) {
+            timers = new Set();
+            this.agentTimers.set(agentId, timers);
+        }
+        const timer = setTimeout(() => {
+            timers?.delete(timer);
+            fn();
+        }, delayMs);
+        timers.add(timer);
+    }
+
+    private clearAgentTimers(agentId: string): void {
+        const timers = this.agentTimers.get(agentId);
+        if (!timers) return;
+        for (const timer of timers) {
+            clearTimeout(timer);
+        }
+        timers.clear();
+        this.agentTimers.delete(agentId);
+    }
 
     constructor() {
         // Trigger connect event on next tick
@@ -1190,7 +1214,7 @@ export class DemoSocket {
                 }
 
                 // Step 1: User message & processing state
-                setTimeout(() => {
+                this.scheduleAgentTimer(agentId, () => {
                     this.emitLocal('acp:message', {
                         agent_id: agentId,
                         item: { role: 'prompt_state', is_processing: true },
@@ -1203,7 +1227,7 @@ export class DemoSocket {
                 }, 50);
 
                 // Step 2: Thought reasoning block
-                setTimeout(() => {
+                this.scheduleAgentTimer(agentId, () => {
                     this.emitLocal('acp:message', {
                         agent_id: agentId,
                         item: {
@@ -1226,7 +1250,7 @@ export class DemoSocket {
                 ] : undefined;
 
                 // Step 3: Tool call step
-                setTimeout(() => {
+                this.scheduleAgentTimer(agentId, () => {
                     this.emitLocal('acp:message', {
                         agent_id: agentId,
                         item: {
@@ -1244,7 +1268,7 @@ export class DemoSocket {
                 }, 400);
 
                 // Step 4: Tool call result & Assistant response stream
-                setTimeout(() => {
+                this.scheduleAgentTimer(agentId, () => {
                     this.emitLocal('acp:message', {
                         agent_id: agentId,
                         item: {
@@ -1261,7 +1285,7 @@ export class DemoSocket {
                     });
 
                     responseChunks.forEach((chunk, idx) => {
-                        setTimeout(() => {
+                        this.scheduleAgentTimer(agentId, () => {
                             this.emitLocal('acp:message', {
                                 agent_id: agentId,
                                 item: {
@@ -1276,7 +1300,7 @@ export class DemoSocket {
                 }, 650);
 
                 // Step 5: Finish processing state
-                setTimeout(() => {
+                this.scheduleAgentTimer(agentId, () => {
                     this.emitLocal('acp:message', {
                         agent_id: agentId,
                         item: { role: 'prompt_state', is_processing: false },
@@ -1286,7 +1310,10 @@ export class DemoSocket {
             }
 
             case 'acp:stop': {
-                this.runningAgents.delete(payload?.agent_id);
+                if (payload?.agent_id) {
+                    this.clearAgentTimers(payload.agent_id);
+                    this.runningAgents.delete(payload.agent_id);
+                }
                 callback?.({ status: 'ok', success: true });
                 break;
             }
@@ -1297,7 +1324,18 @@ export class DemoSocket {
                 break;
             }
 
-            case 'acp:cancel':
+            case 'acp:cancel': {
+                if (payload?.agent_id) {
+                    this.clearAgentTimers(payload.agent_id);
+                    this.emitLocal('acp:message', {
+                        agent_id: payload.agent_id,
+                        item: { role: 'prompt_state', is_processing: false },
+                    });
+                }
+                callback?.({ status: 'ok', success: true });
+                break;
+            }
+
             case 'acp:undo':
             case 'acp:set_model':
             case 'acp:set_reasoning': {

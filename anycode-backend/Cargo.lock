@@ -116,6 +116,7 @@ dependencies = [
  "ropey",
  "rusqlite",
  "rust-embed",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
