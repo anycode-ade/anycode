@@ -325,10 +325,14 @@ impl AcpTerminalManager {
 pub(crate) async fn kill_process_tree(child: &mut tokio::process::Child, pid: Option<u32>) {
     #[cfg(unix)]
     {
-        if let Some(pid) = pid.and_then(|p| i32::try_from(p).ok()).filter(|&p| p > 0) {
+        if let Some(pid) = pid
+            .and_then(|p| i32::try_from(p).ok())
+            .filter(|&p| p > 1)
+            .and_then(rustix::process::Pid::from_raw)
+        {
             // The child was spawned as the leader of its own process group (process_group(0)),
-            // so signaling -pid terminates the shell and all descendant processes.
-            let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
+            // so signaling the process group terminates the child and all descendant processes.
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
         }
         let _ = child.kill().await;
     }

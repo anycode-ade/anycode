@@ -63,4 +63,4 @@ rusqlite = { version = "0.31", features = ["bundled"] }
 zstd = "0.13"
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+rustix = { version = "1", default-features = false, features = ["process"] }
