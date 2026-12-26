@@ -220,7 +220,7 @@ export const AgentRolesManager: React.FC<AgentRolesManagerProps> = ({
                 aria-checked={form.promptMode === 'override'}
                 className={`agent-role-mode-btn ${form.promptMode === 'override' ? 'active' : ''}`}
                 onClick={() => setForm((prev) => ({ ...prev, promptMode: 'override' }))}
-                title="Override global and default general instructions for this session"
+                title="Replace global base instructions and instruct the agent to prioritize this role over default general instructions"
               >
                 Override
               </button>

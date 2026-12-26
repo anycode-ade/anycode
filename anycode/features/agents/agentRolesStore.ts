@@ -204,17 +204,21 @@ export const composeSystemPrompt = (
   };
 };
 
-const SYSTEM_INSTRUCTIONS_TAG_RE = /^\s*<system-instructions(?:\s+[^>]*)?>[\s\S]*?<\/system-instructions>\s*/i;
+const ANYCODE_SYSTEM_INSTRUCTIONS_TAG_RE =
+  /^\s*<system-instructions\b[^>]*\bdata-source="anycode"[^>]*>[\s\S]*?<\/system-instructions>\s*/i;
 
 /**
- * Strips leading `<system-instructions>...</system-instructions>` blocks injected
- * as an ACP fallback so replayed/echoed user messages stay clean in the UI.
+ * Strips leading Anycode-injected `<system-instructions data-source="anycode">...</system-instructions>`
+ * blocks so replayed/echoed user messages stay clean without ever stripping genuine user prompts.
  */
 export const stripInjectedSystemInstructions = (text: string): string => {
+  if (!text.trimStart().startsWith('<system-instructions')) {
+    return text;
+  }
   let rest = text;
   let strippedAny = false;
-  while (SYSTEM_INSTRUCTIONS_TAG_RE.test(rest)) {
-    rest = rest.replace(SYSTEM_INSTRUCTIONS_TAG_RE, '');
+  while (ANYCODE_SYSTEM_INSTRUCTIONS_TAG_RE.test(rest)) {
+    rest = rest.replace(ANYCODE_SYSTEM_INSTRUCTIONS_TAG_RE, '');
     strippedAny = true;
   }
   return strippedAny ? rest : text;

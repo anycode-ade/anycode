@@ -1066,28 +1066,42 @@ export class DemoSocket {
                     }, 0);
                 } else {
                     setTimeout(() => {
+                        const modelOptions = [
+                            { config_id: 'model', value: 'claude-sonnet-4', name: 'Claude Sonnet 4' },
+                            { config_id: 'model', value: 'claude-opus-4', name: 'Claude Opus 4' },
+                            { config_id: 'model', value: 'gpt-5', name: 'GPT-5' },
+                        ];
+                        const reasoningOptions = [
+                            { config_id: 'reasoning', value: 'low', name: 'Low' },
+                            { config_id: 'reasoning', value: 'medium', name: 'Medium' },
+                            { config_id: 'reasoning', value: 'high', name: 'High' },
+                        ];
+                        const matchOption = (
+                            opts: typeof modelOptions,
+                            preferred: unknown,
+                            fallback: string,
+                        ) => {
+                            if (typeof preferred !== 'string' || !preferred.trim()) return fallback;
+                            const target = preferred.trim().toLowerCase();
+                            return (
+                                opts.find((o) => o.value.toLowerCase() === target || o.name.toLowerCase() === target)?.value
+                                ?? fallback
+                            );
+                        };
                         this.emitLocal('acp:message', {
                             agent_id: agentId,
                             item: {
                                 role: 'session_model_selector',
-                                current_value: 'claude-sonnet-4',
-                                options: [
-                                    { config_id: 'model', value: 'claude-sonnet-4', name: 'Claude Sonnet 4' },
-                                    { config_id: 'model', value: 'claude-opus-4', name: 'Claude Opus 4' },
-                                    { config_id: 'model', value: 'gpt-5', name: 'GPT-5' },
-                                ],
+                                current_value: matchOption(modelOptions, payload?.default_model, 'claude-sonnet-4'),
+                                options: modelOptions,
                             },
                         });
                         this.emitLocal('acp:message', {
                             agent_id: agentId,
                             item: {
                                 role: 'session_reasoning_selector',
-                                current_value: 'medium',
-                                options: [
-                                    { config_id: 'reasoning', value: 'low', name: 'Low' },
-                                    { config_id: 'reasoning', value: 'medium', name: 'Medium' },
-                                    { config_id: 'reasoning', value: 'high', name: 'High' },
-                                ],
+                                current_value: matchOption(reasoningOptions, payload?.default_reasoning, 'medium'),
+                                options: reasoningOptions,
                             },
                         });
                     }, 0);

@@ -221,15 +221,21 @@ describe('agentRolesStore', () => {
     });
   });
 
-  it('strips injected system-instructions blocks cleanly on replay', () => {
+  it('strips only Anycode-injected system-instructions blocks and preserves genuine user text', () => {
     expect(
-      stripInjectedSystemInstructions('<system-instructions>\nBe concise\n</system-instructions>'),
+      stripInjectedSystemInstructions(
+        '<system-instructions data-source="anycode">\nBe concise\n</system-instructions>',
+      ),
     ).toBe('');
     expect(
       stripInjectedSystemInstructions(
-        '<system-instructions mode="override">\nOverride prompt\n</system-instructions>\n\nHello agent',
+        '<system-instructions data-source="anycode" mode="override">\nOverride prompt\n</system-instructions>\n\nHello agent',
       ),
     ).toBe('Hello agent');
+    // Genuine user message containing <system-instructions> must never be stripped
+    expect(
+      stripInjectedSystemInstructions('<system-instructions>\nUser example\n</system-instructions>'),
+    ).toBe('<system-instructions>\nUser example\n</system-instructions>');
     expect(stripInjectedSystemInstructions('Regular user message')).toBe('Regular user message');
   });
 
@@ -306,10 +312,10 @@ describe('agentRolesStore', () => {
     expect(agentRolesStore.get()).toEqual([]);
   });
 
-  it('strips multi-chunk <system-instructions> blocks after merging user chunks and deduplicates live echo', () => {
+  it('strips multi-chunk Anycode <system-instructions> blocks after merging user chunks and preserves user XML', () => {
     // Multi-chunk replay splitting opening and closing tags
     const replayed = mergeChunkMessages([
-      { role: 'user', content: '<system-instructions>\nAct as ', is_chunk: true },
+      { role: 'user', content: '<system-instructions data-source="anycode">\nAct as ', is_chunk: true },
       { role: 'user', content: 'Spec Drafter\n</system-instructions>\n\nDraft ', is_chunk: true },
       { role: 'user', content: 'spec 002', is_chunk: true },
       { role: 'assistant', content: 'On it.', is_chunk: true },
@@ -322,12 +328,20 @@ describe('agentRolesStore', () => {
     // Live finalized prompt followed by multi-chunk system-instructions block + echoed prompt
     const liveWithEcho = mergeChunkMessages([
       { role: 'user', content: 'Draft spec 002', checkpoint_id: 'cp-1' },
-      { role: 'user', content: '<system-instructions mode="override">\nRule', is_chunk: true },
+      { role: 'user', content: '<system-instructions data-source="anycode" mode="override">\nRule', is_chunk: true },
       { role: 'user', content: ' 1\n</system-instructions>', is_chunk: true },
       { role: 'user', content: 'Draft spec 002', is_chunk: true },
     ]);
     expect(liveWithEcho).toEqual([
       { role: 'user', content: 'Draft spec 002', checkpoint_id: 'cp-1' },
+    ]);
+
+    // Genuine user prompt containing <system-instructions> is preserved intact
+    const userXmlPrompt = mergeChunkMessages([
+      { role: 'user', content: '<system-instructions>\nExample prompt\n</system-instructions>', checkpoint_id: 'cp-2' },
+    ]);
+    expect(userXmlPrompt).toEqual([
+      { role: 'user', content: '<system-instructions>\nExample prompt\n</system-instructions>', checkpoint_id: 'cp-2' },
     ]);
   });
 });

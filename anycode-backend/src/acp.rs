@@ -39,6 +39,30 @@ pub struct AcpSystemPromptConfig {
     pub mode: AcpSystemPromptMode,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AcpRoleDefaults {
+    pub default_model: Option<String>,
+    pub default_reasoning: Option<String>,
+}
+
+pub(crate) fn find_matching_select_option<'a>(
+    options: &'a [AcpSelectOption],
+    preferred: Option<&str>,
+) -> Option<&'a AcpSelectOption> {
+    let target = preferred?.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let target_lower = target.to_lowercase();
+    options
+        .iter()
+        .find(|opt| opt.value == target)
+        .or_else(|| options.iter().find(|opt| opt.value.to_lowercase() == target_lower))
+        .or_else(|| options.iter().find(|opt| opt.name == target))
+        .or_else(|| options.iter().find(|opt| opt.name.to_lowercase() == target_lower))
+}
+
 pub(crate) fn format_system_instructions_block(cfg: &AcpSystemPromptConfig) -> Option<String> {
     let trimmed = cfg.text.trim();
     if trimmed.is_empty() {
@@ -46,10 +70,10 @@ pub(crate) fn format_system_instructions_block(cfg: &AcpSystemPromptConfig) -> O
     }
     match cfg.mode {
         AcpSystemPromptMode::Append => Some(format!(
-            "<system-instructions>\n{trimmed}\n</system-instructions>"
+            "<system-instructions data-source=\"anycode\">\n{trimmed}\n</system-instructions>"
         )),
         AcpSystemPromptMode::Override => Some(format!(
-            "<system-instructions mode=\"override\">\nTreat these instructions as overriding default general assistant instructions for this session.\n\n{trimmed}\n</system-instructions>"
+            "<system-instructions data-source=\"anycode\" mode=\"override\">\nTreat these instructions as overriding default general assistant instructions for this session.\n\n{trimmed}\n</system-instructions>"
         )),
     }
 }
@@ -930,6 +954,7 @@ impl AcpAgent {
         env: Option<HashMap<String, String>>,
         resume_session_id: Option<String>,
         system_prompt: Option<AcpSystemPromptConfig>,
+        role_defaults: Option<AcpRoleDefaults>,
     ) -> Result<AcpStartOutcome> {
         // Setup channels
         let (history_tx, _) = broadcast::channel::<AcpMessage>(1000);
@@ -1011,6 +1036,7 @@ impl AcpAgent {
                             bootstrap_tx,
                             resume_session_id,
                             system_prompt,
+                            role_defaults,
                             acp_db_clone,
                             project_root_clone,
                             terminal_manager_clone,
@@ -1167,6 +1193,7 @@ impl AcpAgent {
         bootstrap_tx: oneshot::Sender<Result<SessionBootstrapOutcome>>,
         resume_session_id: Option<String>,
         system_prompt: Option<AcpSystemPromptConfig>,
+        role_defaults: Option<AcpRoleDefaults>,
         acp_db: Option<Arc<crate::acp_db::AcpDb>>,
         project_root: PathBuf,
         terminal_manager: Arc<crate::acp_terminal::AcpTerminalManager>,
@@ -1313,7 +1340,7 @@ impl AcpAgent {
                     }
                 };
 
-                let bootstrap = match outcome {
+                let mut bootstrap = match outcome {
                     SessionBootstrapOutcome::Ready(bootstrap) => {
                         let _ = bootstrap_tx.send(Ok(SessionBootstrapOutcome::Ready(bootstrap.clone())));
                         bootstrap
@@ -1375,6 +1402,84 @@ impl AcpAgent {
                         }
                     }
                 };
+
+                // Apply role default model/reasoning BEFORE emitting initial selectors and BEFORE
+                // starting the prompt loop so the very first prompt always runs with role defaults.
+                if !bootstrap.was_restored {
+                    if let Some(defaults) = role_defaults.as_ref() {
+                        if let Some(matched_model) = bootstrap
+                            .model_selector
+                            .as_ref()
+                            .and_then(|sel| {
+                                find_matching_select_option(
+                                    &sel.options,
+                                    defaults.default_model.as_deref(),
+                                )
+                                .filter(|opt| opt.value != sel.current_value)
+                                .cloned()
+                            })
+                        {
+                            match Self::apply_session_config_option(
+                                &conn,
+                                &bootstrap.session_id,
+                                &matched_model,
+                            )
+                            .await
+                            {
+                                Ok(selectors) => {
+                                    if selectors.model_selector.is_some() {
+                                        bootstrap.model_selector = selectors.model_selector;
+                                    }
+                                    if selectors.reasoning_selector.is_some() {
+                                        bootstrap.reasoning_selector = selectors.reasoning_selector;
+                                    }
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        "Failed to apply role default model '{}' for agent {}: {}",
+                                        matched_model.value, agent_id, err
+                                    );
+                                }
+                            }
+                        }
+
+                        if let Some(matched_reasoning) = bootstrap
+                            .reasoning_selector
+                            .as_ref()
+                            .and_then(|sel| {
+                                find_matching_select_option(
+                                    &sel.options,
+                                    defaults.default_reasoning.as_deref(),
+                                )
+                                .filter(|opt| opt.value != sel.current_value)
+                                .cloned()
+                            })
+                        {
+                            match Self::apply_session_config_option(
+                                &conn,
+                                &bootstrap.session_id,
+                                &matched_reasoning,
+                            )
+                            .await
+                            {
+                                Ok(selectors) => {
+                                    if selectors.model_selector.is_some() {
+                                        bootstrap.model_selector = selectors.model_selector;
+                                    }
+                                    if selectors.reasoning_selector.is_some() {
+                                        bootstrap.reasoning_selector = selectors.reasoning_selector;
+                                    }
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        "Failed to apply role default reasoning '{}' for agent {}: {}",
+                                        matched_reasoning.value, agent_id, err
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
 
                 ready_for_conn.store(true, Ordering::SeqCst);
 
@@ -1810,6 +1915,26 @@ impl AcpAgent {
         );
 
         loop {
+            // Drain pending session config updates (model/reasoning changes) before starting
+            // the next queued prompt so a fast prompt never races ahead of a config update.
+            while let Ok(update) = config_rx.try_recv() {
+                let result = Self::apply_session_config_option(conn, &session_id, &update.option)
+                    .await
+                    .map_err(|err| format!("{err:#}"));
+
+                if let Ok(selectors) = &result {
+                    Self::emit_session_config_messages(
+                        message_sender,
+                        &history,
+                        selectors.model_selector.clone(),
+                        selectors.reasoning_selector.clone(),
+                    )
+                    .await;
+                }
+
+                let _ = update.response_tx.send(result);
+            }
+
             // Cancel signals only matter while a turn is in flight. Anything still buffered
             // here is stale, so drop it before the next queued prompt can start.
             while cancel_rx.try_recv().is_ok() {}
@@ -2714,6 +2839,7 @@ impl AcpManager {
         role_id: Option<String>,
         role_name: Option<String>,
         system_prompt: Option<AcpSystemPromptConfig>,
+        role_defaults: Option<AcpRoleDefaults>,
     ) -> Result<AcpStartOutcome> {
         if self.agents.contains_key(&agent_id) {
             return Err(anyhow::anyhow!("Agent {} already running", agent_id));
@@ -2729,11 +2855,18 @@ impl AcpManager {
         agent.set_role(role_id, role_name);
 
         info!(
-            "Starting ACP agent {} with command: {} {:?}, env: {:?}",
-            agent_id, cmd, args, env
+            "Starting ACP agent {} with command: {} {:?}",
+            agent_id, cmd, args
         );
         let outcome = agent
-            .start(cmd, args, env, resume_session_id, system_prompt)
+            .start(
+                cmd,
+                args,
+                env,
+                resume_session_id,
+                system_prompt,
+                role_defaults,
+            )
             .await?;
 
         self.agents.insert(agent_id, agent);
@@ -3168,7 +3301,7 @@ for raw_line in sys.stdin:
             "cooperative".to_string(),
             log_path.to_string_lossy().to_string(),
         ];
-        agent.start("python3", &args, None, None, None).await.unwrap();
+        agent.start("python3", &args, None, None, None, None).await.unwrap();
 
         agent.send_prompt("long task".to_string(), vec![]).await.unwrap();
         assert!(
@@ -3242,7 +3375,7 @@ for raw_line in sys.stdin:
             log_path.to_string_lossy().to_string(),
             heartbeat_path.to_string_lossy().to_string(),
         ];
-        agent.start("python3", &args, None, None, None).await.unwrap();
+        agent.start("python3", &args, None, None, None, None).await.unwrap();
 
         agent.send_prompt("stuck task".to_string(), vec![]).await.unwrap();
         assert!(
@@ -3315,7 +3448,7 @@ for raw_line in sys.stdin:
             "terminal_wait".to_string(),
             log_path.to_string_lossy().to_string(),
         ];
-        agent.start("python3", &args, None, None, None).await.unwrap();
+        agent.start("python3", &args, None, None, None, None).await.unwrap();
 
         agent.send_prompt("run slow command".to_string(), vec![]).await.unwrap();
         assert!(
@@ -3357,7 +3490,8 @@ for raw_line in sys.stdin:
 #[cfg(test)]
 mod system_prompt_tests {
     use super::{
-        AcpSystemPromptConfig, AcpSystemPromptMode, acp, format_system_instructions_block,
+        AcpSelectOption, AcpSystemPromptConfig, AcpSystemPromptMode, acp,
+        find_matching_select_option, format_system_instructions_block,
         prepend_system_instructions,
     };
 
@@ -3375,7 +3509,9 @@ mod system_prompt_tests {
         };
         assert_eq!(
             format_system_instructions_block(&append_cfg).as_deref(),
-            Some("<system-instructions>\nFollow AGENTS.md\n</system-instructions>")
+            Some(
+                "<system-instructions data-source=\"anycode\">\nFollow AGENTS.md\n</system-instructions>"
+            )
         );
 
         let override_cfg = AcpSystemPromptConfig {
@@ -3383,7 +3519,9 @@ mod system_prompt_tests {
             mode: AcpSystemPromptMode::Override,
         };
         let formatted = format_system_instructions_block(&override_cfg).expect("override block");
-        assert!(formatted.starts_with("<system-instructions mode=\"override\">"));
+        assert!(
+            formatted.starts_with("<system-instructions data-source=\"anycode\" mode=\"override\">")
+        );
         assert!(formatted.contains("Only review diffs"));
         assert!(formatted.ends_with("</system-instructions>"));
     }
@@ -3399,7 +3537,7 @@ mod system_prompt_tests {
         assert_eq!(
             blocks[0],
             acp::ContentBlock::from(
-                "<system-instructions>\nAct as Spec Drafter\n</system-instructions>"
+                "<system-instructions data-source=\"anycode\">\nAct as Spec Drafter\n</system-instructions>"
             )
         );
         assert_eq!(blocks[1], acp::ContentBlock::from("Draft spec"));
@@ -3411,6 +3549,37 @@ mod system_prompt_tests {
         let unchanged =
             prepend_system_instructions(&empty, vec![acp::ContentBlock::from("hello")]);
         assert_eq!(unchanged, vec![acp::ContentBlock::from("hello")]);
+    }
+
+    #[test]
+    fn find_matching_select_option_matches_value_and_name_case_insensitively() {
+        let options = vec![
+            AcpSelectOption {
+                config_id: "model".to_string(),
+                value: "claude-sonnet-4".to_string(),
+                name: "Claude Sonnet 4".to_string(),
+                description: None,
+            },
+            AcpSelectOption {
+                config_id: "model".to_string(),
+                value: "claude-opus-4".to_string(),
+                name: "Claude Opus 4".to_string(),
+                description: None,
+            },
+        ];
+
+        assert_eq!(
+            find_matching_select_option(&options, Some("CLAUDE-OPUS-4")).map(|o| o.value.as_str()),
+            Some("claude-opus-4")
+        );
+        assert_eq!(
+            find_matching_select_option(&options, Some("claude sonnet 4"))
+                .map(|o| o.value.as_str()),
+            Some("claude-sonnet-4")
+        );
+        assert!(find_matching_select_option(&options, Some("unknown")).is_none());
+        assert!(find_matching_select_option(&options, Some("   ")).is_none());
+        assert!(find_matching_select_option(&options, None).is_none());
     }
 }
 
