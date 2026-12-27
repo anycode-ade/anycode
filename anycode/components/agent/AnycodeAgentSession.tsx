@@ -4,20 +4,41 @@ import {
   type AgentSessionProps,
   type AcpCustomComponents,
   type AcpEmptyStateRenderProps,
+  type AcpAvatarProps,
 } from 'anycode-agent';
 import { AnycodeCodeBlock, AnycodeDiffBlock } from './AnycodeBlocks';
 import { AcpTerminalView } from './AcpTerminalView';
 import { AcpEmptyTemplates } from './AcpEmptyTemplates';
 import { AcpAvatar } from './AcpAvatar';
 
-export const AnycodeAgentSession: React.FC<AgentSessionProps> = (props) => {
+export interface AnycodeAgentSessionProps extends AgentSessionProps {
+  roleName?: string;
+  roleAvatar?: string;
+}
+
+export const AnycodeAgentSession: React.FC<AnycodeAgentSessionProps> = ({
+  roleName,
+  roleAvatar,
+  ...props
+}) => {
+  const AvatarComponent = useMemo(() => {
+    if (!roleAvatar) return AcpAvatar;
+    const RoleAvatarSlot: React.FC<AcpAvatarProps> = (avatarProps) => (
+      <AcpAvatar
+        {...avatarProps}
+        avatar={avatarProps.type === 'agent' ? (avatarProps.avatar ?? roleAvatar) : avatarProps.avatar}
+      />
+    );
+    return RoleAvatarSlot;
+  }, [roleAvatar]);
+
   const customComponents: AcpCustomComponents = useMemo(() => ({
     CodeBlock: AnycodeCodeBlock,
     DiffBlock: AnycodeDiffBlock,
     TerminalView: AcpTerminalView,
-    Avatar: AcpAvatar,
+    Avatar: AvatarComponent,
     ...props.components,
-  }), [props.components]);
+  }), [AvatarComponent, props.components]);
 
   const emptyState = useMemo(() => {
     if (props.emptyState) return props.emptyState;
@@ -28,9 +49,11 @@ export const AnycodeAgentSession: React.FC<AgentSessionProps> = (props) => {
         agentTitle={agentTitle}
         agentId={agentId}
         agentAuthors={agentAuthors}
+        roleName={roleName}
+        roleAvatar={roleAvatar}
       />
     );
-  }, [props.emptyState]);
+  }, [props.emptyState, roleName, roleAvatar]);
 
   return (
     <AgentSession

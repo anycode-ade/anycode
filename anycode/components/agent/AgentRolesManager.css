@@ -1,0 +1,389 @@
+.agent-roles-manager {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  font-family: var(--interface-font-family);
+  font-size: var(--interface-font-size, 14px);
+}
+
+.agent-roles-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.agent-roles-title {
+  margin: 0 0 4px 0;
+  font-size: 1em;
+  font-weight: 600;
+  color: var(--theme-foreground, #eee);
+}
+
+.agent-roles-desc {
+  margin: 0;
+  font-size: 0.84em;
+  color: var(--theme-muted-foreground, #888);
+  line-height: 1.4;
+}
+
+.agent-roles-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.agent-roles-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  font-size: 0.84em;
+  font-weight: 500;
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+  font-family: inherit;
+}
+
+.agent-roles-btn.primary {
+  background: color-mix(in srgb, var(--theme-accent-background, #007acc) 22%, transparent);
+  border-color: color-mix(in srgb, var(--theme-accent-background, #007acc) 45%, transparent);
+  color: var(--theme-foreground, #f0f0f0);
+}
+
+.agent-roles-btn.primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--theme-accent-background, #007acc) 32%, transparent);
+}
+
+.agent-roles-btn.secondary {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(255, 255, 255, 0.1);
+  color: var(--theme-muted-foreground, #aaa);
+}
+
+.agent-roles-btn.secondary:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.09);
+  color: var(--theme-foreground, #eee);
+}
+
+.agent-roles-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.agent-roles-global-details {
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.08));
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: rgba(0, 0, 0, 0.12);
+}
+
+.agent-roles-global-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 0.86em;
+  font-weight: 500;
+  color: var(--theme-muted-foreground, #bbb);
+  user-select: none;
+}
+
+.agent-roles-global-body {
+  margin-top: 10px;
+}
+
+.agent-roles-global-mode-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.agent-role-form-card {
+  border: 1px solid color-mix(in srgb, var(--theme-accent-background, #007acc) 35%, var(--border-color, #333));
+  border-radius: 8px;
+  padding: 12px;
+  background: rgba(0, 0, 0, 0.18);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.agent-role-form-title {
+  font-size: 0.92em;
+  font-weight: 600;
+  color: var(--theme-foreground, #f0f0f0);
+}
+
+.agent-role-form-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.agent-role-form-row {
+  display: flex;
+  gap: 10px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+}
+
+.agent-role-form-row > .agent-role-field:first-child {
+  flex: 1;
+  min-width: 180px;
+}
+
+.agent-role-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+}
+
+.agent-role-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.agent-role-field label {
+  font-size: 0.8em;
+  color: var(--theme-muted-foreground, #999);
+}
+
+.agent-role-field-hint {
+  font-size: 0.76em;
+  color: #f5b942;
+  line-height: 1.35;
+}
+
+.agent-role-field input,
+.agent-role-field select,
+.agent-role-field textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.12));
+  background: var(--input-bg, rgba(0, 0, 0, 0.25));
+  color: var(--theme-foreground, #eee);
+  font-family: inherit;
+  font-size: 0.86em;
+  outline: none;
+}
+
+.agent-role-field textarea {
+  resize: vertical;
+  line-height: 1.45;
+  min-height: 72px;
+}
+
+.agent-role-field input:focus,
+.agent-role-field select:focus,
+.agent-role-field textarea:focus {
+  border-color: var(--theme-accent-background, #007acc);
+}
+
+.agent-role-mode-toggle {
+  display: inline-flex;
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.12));
+  border-radius: 6px;
+  overflow: hidden;
+  background: rgba(0, 0, 0, 0.2);
+}
+
+.agent-role-mode-btn {
+  padding: 5px 10px;
+  border: none;
+  background: transparent;
+  color: var(--theme-muted-foreground, #999);
+  font-size: 0.82em;
+  font-weight: 500;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.agent-role-mode-btn.active {
+  background: color-mix(in srgb, var(--theme-accent-background, #007acc) 28%, transparent);
+  color: var(--theme-foreground, #fff);
+}
+
+.agent-role-avatar-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.agent-role-avatar-preview,
+.agent-role-item-avatar {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex-shrink: 0;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.agent-role-form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.agent-roles-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.agent-roles-empty {
+  padding: 18px;
+  text-align: center;
+  color: var(--theme-muted-foreground, #888);
+  font-size: 0.86em;
+  background: rgba(0, 0, 0, 0.14);
+  border-radius: 8px;
+}
+
+.agent-role-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.08));
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.agent-role-item-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+}
+
+.agent-role-item-content {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.agent-role-item-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.agent-role-item-name {
+  font-weight: 600;
+  font-size: 0.92em;
+  color: var(--theme-foreground, #f0f0f0);
+}
+
+.agent-role-badge {
+  font-size: 0.72em;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 4px;
+  text-transform: lowercase;
+  line-height: 1.4;
+}
+
+.agent-role-badge.mode,
+.agent-role-badge.mode-append {
+  background: color-mix(in srgb, var(--theme-accent-background, #007acc) 16%, transparent);
+  color: var(--theme-accent-background, #64afff);
+  border: 1px solid color-mix(in srgb, var(--theme-accent-background, #007acc) 30%, transparent);
+}
+
+.agent-role-badge.mode-override {
+  background: rgba(245, 158, 11, 0.14);
+  color: #f5b942;
+  border: 1px solid rgba(245, 158, 11, 0.3);
+}
+
+.agent-role-badge.builtin {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--theme-muted-foreground, #999);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.agent-role-item-desc {
+  font-size: 0.82em;
+  color: var(--theme-muted-foreground, #aaa);
+  line-height: 1.35;
+}
+
+.agent-role-item-instructions {
+  font-size: 0.78em;
+  color: var(--theme-muted-foreground, #80868d);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.35;
+}
+
+.agent-role-item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 3px;
+}
+
+.agent-role-meta-chip {
+  font-size: 0.74em;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--theme-muted-foreground, #b0b6be);
+}
+
+.agent-role-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.agent-role-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: var(--theme-muted-foreground, #888);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.agent-role-icon-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--theme-foreground, #eee);
+}
+
+.agent-role-icon-btn.danger:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.16);
+  color: #f87171;
+}
+
+.agent-role-icon-btn:disabled {
+  opacity: 0.3;
+  cursor: not-allowed;
+}

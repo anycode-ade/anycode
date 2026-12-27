@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { type AcpAgent, type AcpSession, type AcpSessionSummary } from '../../types';
+import { type AcpAgent, type AcpSession, type AcpSessionSummary, type AgentRole } from '../../types';
 import { parseAgentDisplayName, resolveAgentDisplay, getAgentAvatar } from '../../agents';
 import { AgentIcon } from './AgentIcon';
 import { AcpAvatar } from './AcpAvatar';
@@ -7,6 +7,12 @@ import { Icons } from '../Icons';
 import { loadSelectedProfiles, saveSelectedProfiles } from '../../storage';
 import { AcpOpenedAgentCard } from './AcpOpenedAgentCard';
 import { AcpSessionsView } from './AcpSessionsView';
+import {
+  useAgentRoles,
+  loadSelectedRoleId,
+  saveSelectedRoleId,
+  sanitizeAvatarUrl,
+} from '../../features/agents/agentRolesStore';
 import type { WorkspaceProject } from '../../workspace';
 import './AcpEmptyPane.css';
 
@@ -20,7 +26,7 @@ interface AcpEmptyPaneProps {
   availableAgents: AcpAgent[];
   onSelectAgent: (agentId: string) => void;
   onCloseAgent: (agentId: string) => void;
-  onStartAgent: (agent: AcpAgent, projectId?: string) => string | null | undefined;
+  onStartAgent: (agent: AcpAgent, projectId?: string, role?: AgentRole | null) => string | null | undefined;
   onOpenSettings?: () => void;
   onOpenRegistry?: () => void;
   onLoadSessions?: (agent: AcpAgent, projectId?: string) => Promise<AcpSessionSummary[]>;
@@ -42,10 +48,35 @@ export const AcpEmptyPane: React.FC<AcpEmptyPaneProps> = ({
   onResumeSession,
 }) => {
   const openedSessions = agents.filter((item) => item.isActive || item.isStarting);
+  const roles = useAgentRoles();
+  const [selectedRoleId, setSelectedRoleId] = useState<string | null>(() => loadSelectedRoleId());
+  const [brokenAvatarUrls, setBrokenAvatarUrls] = useState<Record<string, boolean>>({});
   const [selectedProfiles, setSelectedProfiles] = useState<Record<string, string>>(() => loadSelectedProfiles());
   const [activeSessionsAgent, setActiveSessionsAgent] = useState<{ agent: AcpAgent; baseName: string } | null>(null);
   const [openedProjectFilter, setOpenedProjectFilter] = useState<string>('all');
   const selectedProject = projects.find((project) => project.id === selectedProjectId);
+
+  const selectedRole = useMemo(() => {
+    if (!selectedRoleId) return null;
+    return roles.find((role) => role.id === selectedRoleId) ?? null;
+  }, [roles, selectedRoleId]);
+
+  useEffect(() => {
+    if (selectedRoleId && !roles.some((role) => role.id === selectedRoleId)) {
+      setSelectedRoleId(null);
+      saveSelectedRoleId(null);
+    }
+  }, [roles, selectedRoleId]);
+
+  const handleSelectRole = (roleId: string | null) => {
+    setSelectedRoleId(roleId);
+    saveSelectedRoleId(roleId);
+  };
+
+  const roleDefaultAgent = useMemo(() => {
+    if (!selectedRole?.defaultAgentId) return null;
+    return availableAgents.find((agent) => agent.id === selectedRole.defaultAgentId) ?? null;
+  }, [availableAgents, selectedRole]);
 
   const openedProjectOptions = useMemo(() => {
     const counts = new Map<string, number>();
@@ -89,7 +120,7 @@ export const AcpEmptyPane: React.FC<AcpEmptyPaneProps> = ({
 
   const startAgent = (agent: AcpAgent) => {
     if (!selectedProjectId) return;
-    const startedAgentId = onStartAgent(agent, selectedProjectId);
+    const startedAgentId = onStartAgent(agent, selectedProjectId, selectedRole);
     if (startedAgentId) {
       onSelectAgent(startedAgentId);
     }
@@ -173,6 +204,93 @@ export const AcpEmptyPane: React.FC<AcpEmptyPaneProps> = ({
       {availableAgents.length > 0 ? (
         <div className="acp-pane-start-agents acp-pane-start-agents-wide">
           <div className="acp-pane-start-agents-title">Start a new agent</div>
+
+          <div className="acp-pane-roles-section" aria-label="Agent role preset">
+            <div className="acp-pane-roles-bar" role="radiogroup" aria-label="Select agent role">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={selectedRole === null}
+                className={`acp-pane-role-pill ${selectedRole === null ? 'is-active' : ''}`}
+                onClick={() => handleSelectRole(null)}
+                title="Start with default agent instructions (no role preset)"
+              >
+                Default
+              </button>
+              {roles.map((role) => {
+                const safeRoleAvatar = sanitizeAvatarUrl(role.avatar);
+                return (
+                <button
+                  key={role.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={selectedRole?.id === role.id}
+                  className={`acp-pane-role-pill ${selectedRole?.id === role.id ? 'is-active' : ''}`}
+                  onClick={() => handleSelectRole(role.id)}
+                  title={role.description || role.instructions || role.name}
+                >
+                  {safeRoleAvatar && !brokenAvatarUrls[safeRoleAvatar] && (
+                    <img
+                      src={safeRoleAvatar}
+                      alt=""
+                      className="acp-pane-role-pill-avatar"
+                      onError={() => setBrokenAvatarUrls((prev) => (prev[safeRoleAvatar] ? prev : { ...prev, [safeRoleAvatar]: true }))}
+                    />
+                  )}
+                  <span>{role.name}</span>
+                </button>
+                );
+              })}
+              {onOpenSettings && (
+                <button
+                  type="button"
+                  className="acp-pane-role-manage-btn"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onOpenSettings();
+                  }}
+                  title="Manage roles in Agent Settings"
+                  aria-label="Manage roles"
+                >
+                  + Manage
+                </button>
+              )}
+            </div>
+
+            {selectedRole && (
+              <div className="acp-pane-role-summary">
+                <div className="acp-pane-role-summary-info">
+                  <span className={`acp-pane-role-mode-tag mode-${selectedRole.promptMode}`}>
+                    {selectedRole.promptMode}
+                  </span>
+                  <span className="acp-pane-role-summary-text">
+                    {selectedRole.description || selectedRole.instructions || selectedRole.name}
+                  </span>
+                  {selectedRole.defaultModel && (
+                    <span className="acp-pane-role-hint">model: {selectedRole.defaultModel}</span>
+                  )}
+                  {selectedRole.defaultReasoning && (
+                    <span className="acp-pane-role-hint">reasoning: {selectedRole.defaultReasoning}</span>
+                  )}
+                </div>
+                {roleDefaultAgent && (
+                  <button
+                    type="button"
+                    className="acp-pane-role-launch-btn"
+                    disabled={!selectedProjectId}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      startAgent(roleDefaultAgent);
+                    }}
+                    title={`Launch ${selectedRole.name} with ${roleDefaultAgent.name}`}
+                  >
+                    Start {selectedRole.name}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
           <div className="acp-pane-empty-actions">
             {(() => {
               // Group available agents by baseName
@@ -201,9 +319,15 @@ export const AcpEmptyPane: React.FC<AcpEmptyPaneProps> = ({
               return Array.from(groupsMap.values()).map((group) => {
                 const hasMultipleProfiles = group.profiles.length > 1;
                 const hasSingleProfileWithAccount = group.profiles.length === 1 && group.profiles[0].profileName !== 'Default';
+                const isRoleDefaultCard = Boolean(
+                  selectedRole?.defaultAgentId
+                  && group.profiles.some((p) => p.agent.id === selectedRole.defaultAgentId),
+                );
                 const selectedAgent = selectedProfiles[group.baseName]
                   ? group.profiles.find((p) => p.agent.id === selectedProfiles[group.baseName])?.agent || group.defaultAgent
-                  : group.defaultAgent;
+                  : isRoleDefaultCard && roleDefaultAgent
+                    ? roleDefaultAgent
+                    : group.defaultAgent;
 
                 const authorsLabel = selectedAgent.authors?.filter((author) => author.trim()).join(', ');
                 const baseLower = group.baseName.toLowerCase();
@@ -224,7 +348,7 @@ export const AcpEmptyPane: React.FC<AcpEmptyPaneProps> = ({
                 return (
                   <div
                     key={group.baseName}
-                    className="acp-start-card"
+                    className={`acp-start-card ${isRoleDefaultCard ? 'is-role-default' : ''}`}
                     onClick={(event) => {
                       event.stopPropagation();
                       startAgent(selectedAgent);
@@ -239,7 +363,9 @@ export const AcpEmptyPane: React.FC<AcpEmptyPaneProps> = ({
                         startAgent(selectedAgent);
                       }
                     }}
-                    title={selectedProjectId ? `Start ${group.baseName} in ${selectedProject?.name ?? 'selected project'}` : 'Select a project before starting an agent'}
+                    title={selectedProjectId
+                      ? `Start ${group.baseName}${selectedRole ? ` as ${selectedRole.name}` : ''} in ${selectedProject?.name ?? 'selected project'}`
+                      : 'Select a project before starting an agent'}
                   >
                     <div className={`acp-start-card-icon-box ${selectedAgent.avatar || getAgentAvatar(selectedAgent.id, group.baseName) ? 'has-avatar' : ''}`}>
                       <AcpAvatar
@@ -256,6 +382,11 @@ export const AcpEmptyPane: React.FC<AcpEmptyPaneProps> = ({
                         <span className="acp-start-card-title">{group.baseName}</span>
                         {authorsLabel && (
                           <span className="acp-start-card-authors" title={`Authors: ${authorsLabel}`}>by {authorsLabel}</span>
+                        )}
+                        {isRoleDefaultCard && (
+                          <span className="acp-start-card-role-badge" title={`Default agent for ${selectedRole?.name}`}>
+                            Role default
+                          </span>
                         )}
                       </div>
 

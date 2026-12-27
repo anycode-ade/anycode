@@ -13,6 +13,7 @@ import { AcpIcons } from './AcpIcons';
 import { AgentIcon } from './AgentIcon';
 import { AvatarCropModal } from '../AvatarCropModal';
 import { AvatarSettings } from '../AvatarSettings';
+import { AgentRolesManager } from './AgentRolesManager';
 
 const CHAT_FULL_WIDTH_KEY = 'anycode:chatFullWidth';
 const CHAT_FULL_WIDTH_EVENT = 'anycode:chat-full-width-change';
@@ -494,6 +495,10 @@ export const AcpSettings: React.FC<AcpSettingsProps> = ({
               <span className="settings-toggle-knob" />
             </button>
           </div>
+        </div>
+
+        <div className="agent-settings-item">
+          <AgentRolesManager availableAgents={agents} embedded />
         </div>
 
         {agents.length === 0 ? (

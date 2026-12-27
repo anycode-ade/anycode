@@ -24,6 +24,78 @@ use tokio::sync::{Notify, RwLock, broadcast, mpsc, oneshot, watch};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tracing::{debug, error, info, warn};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpSystemPromptMode {
+    #[default]
+    Append,
+    Override,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AcpSystemPromptConfig {
+    pub text: String,
+    pub mode: AcpSystemPromptMode,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AcpRoleDefaults {
+    pub default_model: Option<String>,
+    pub default_reasoning: Option<String>,
+}
+
+pub(crate) fn find_matching_select_option<'a>(
+    options: &'a [AcpSelectOption],
+    preferred: Option<&str>,
+) -> Option<&'a AcpSelectOption> {
+    let target = preferred?.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let target_lower = target.to_lowercase();
+    options
+        .iter()
+        .find(|opt| opt.value == target)
+        .or_else(|| {
+            options
+                .iter()
+                .find(|opt| opt.value.to_lowercase() == target_lower)
+        })
+        .or_else(|| options.iter().find(|opt| opt.name == target))
+        .or_else(|| {
+            options
+                .iter()
+                .find(|opt| opt.name.to_lowercase() == target_lower)
+        })
+}
+
+pub(crate) fn format_system_instructions_block(cfg: &AcpSystemPromptConfig) -> Option<String> {
+    let trimmed = cfg.text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match cfg.mode {
+        AcpSystemPromptMode::Append => Some(format!(
+            "<system-instructions data-source=\"anycode\">\n{trimmed}\n</system-instructions>"
+        )),
+        AcpSystemPromptMode::Override => Some(format!(
+            "<system-instructions data-source=\"anycode\" mode=\"override\">\nTreat these instructions as overriding default general assistant instructions for this session.\n\n{trimmed}\n</system-instructions>"
+        )),
+    }
+}
+
+pub(crate) fn prepend_system_instructions(
+    cfg: &AcpSystemPromptConfig,
+    mut blocks: Vec<acp::ContentBlock>,
+) -> Vec<acp::ContentBlock> {
+    if let Some(wrapped) = format_system_instructions_block(cfg) {
+        blocks.insert(0, acp::ContentBlock::from(wrapped));
+    }
+    blocks
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcpUserMessage {
     pub content: String,
@@ -688,6 +760,7 @@ pub struct SessionBootstrap {
     pub model_selector: Option<AcpModelSelector>,
     pub reasoning_selector: Option<AcpReasoningSelector>,
     pub prompt_capabilities: acp::PromptCapabilities,
+    pub was_restored: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -713,6 +786,7 @@ struct PendingConfigUpdate {
 }
 
 const DEFAULT_CANCEL_TIMEOUT: Duration = Duration::from_secs(4);
+const ROLE_DEFAULT_CONFIG_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PromptTurnOutcome {
@@ -756,6 +830,8 @@ fn set_processing_state(
 pub struct AcpAgent {
     agent_id: String,
     agent_name: String,
+    role_id: Option<String>,
+    role_name: Option<String>,
     connection: Option<ConnectionTo<agent_client_protocol::Agent>>,
     session_id: Option<acp::SessionId>,
     started: bool,
@@ -806,6 +882,8 @@ impl AcpAgent {
         Self {
             agent_id,
             agent_name,
+            role_id: None,
+            role_name: None,
             connection: None,
             session_id: None,
             started: false,
@@ -851,6 +929,19 @@ impl AcpAgent {
         self.session_id = Some(session_id);
     }
 
+    pub fn set_role(&mut self, role_id: Option<String>, role_name: Option<String>) {
+        self.role_id = role_id;
+        self.role_name = role_name;
+    }
+
+    pub fn role_id(&self) -> Option<&str> {
+        self.role_id.as_deref()
+    }
+
+    pub fn role_name(&self) -> Option<&str> {
+        self.role_name.as_deref()
+    }
+
     #[cfg(test)]
     pub fn init_message_sender_for_test(&mut self) -> broadcast::Receiver<AcpMessage> {
         let (tx, rx) = broadcast::channel(100);
@@ -871,6 +962,8 @@ impl AcpAgent {
         args: &[String],
         env: Option<HashMap<String, String>>,
         resume_session_id: Option<String>,
+        system_prompt: Option<AcpSystemPromptConfig>,
+        role_defaults: Option<AcpRoleDefaults>,
     ) -> Result<AcpStartOutcome> {
         // Setup channels
         let (history_tx, _) = broadcast::channel::<AcpMessage>(1000);
@@ -951,6 +1044,8 @@ impl AcpAgent {
                             auth_rx,
                             bootstrap_tx,
                             resume_session_id,
+                            system_prompt,
+                            role_defaults,
                             acp_db_clone,
                             project_root_clone,
                             terminal_manager_clone,
@@ -1106,6 +1201,8 @@ impl AcpAgent {
         mut auth_rx: mpsc::Receiver<(String, oneshot::Sender<Result<SessionBootstrap>>)>,
         bootstrap_tx: oneshot::Sender<Result<SessionBootstrapOutcome>>,
         resume_session_id: Option<String>,
+        system_prompt: Option<AcpSystemPromptConfig>,
+        role_defaults: Option<AcpRoleDefaults>,
         acp_db: Option<Arc<crate::acp_db::AcpDb>>,
         project_root: PathBuf,
         terminal_manager: Arc<crate::acp_terminal::AcpTerminalManager>,
@@ -1253,7 +1350,14 @@ impl AcpAgent {
                 };
 
                 let bootstrap = match outcome {
-                    SessionBootstrapOutcome::Ready(bootstrap) => {
+                    SessionBootstrapOutcome::Ready(mut bootstrap) => {
+                        Self::apply_role_defaults(
+                            &conn,
+                            &agent_id_for_conn,
+                            &mut bootstrap,
+                            role_defaults.as_ref(),
+                        )
+                        .await;
                         let _ = bootstrap_tx.send(Ok(SessionBootstrapOutcome::Ready(bootstrap.clone())));
                         bootstrap
                     }
@@ -1285,6 +1389,13 @@ impl AcpAgent {
                                             match Self::build_session_bootstrap(response.session_id, response.config_options.as_deref()) {
                                                 Ok(mut b) => {
                                                     b.prompt_capabilities = prompt_capabilities.clone();
+                                                    Self::apply_role_defaults(
+                                                        &conn,
+                                                        &agent_id_for_conn,
+                                                        &mut b,
+                                                        role_defaults.as_ref(),
+                                                    )
+                                                    .await;
                                                     let _ = reply_tx.send(Ok(b.clone()));
                                                     authenticated_bootstrap = Some(b);
                                                     break;
@@ -1325,6 +1436,12 @@ impl AcpAgent {
                 )
                 .await;
 
+                let mut pending_system_prompt = if bootstrap.was_restored {
+                    None
+                } else {
+                    system_prompt
+                };
+
                 Self::run_prompt_loop(
                     &conn,
                     &agent_id,
@@ -1340,6 +1457,7 @@ impl AcpAgent {
                     queue_paused,
                     bootstrap.session_id,
                     bootstrap.prompt_capabilities,
+                    &mut pending_system_prompt,
                     &mut config_rx,
                     &mut cancel_rx,
                     terminal_manager,
@@ -1444,6 +1562,7 @@ impl AcpAgent {
             match Self::restore_session(conn, resume_session_id, &cwd).await? {
                 RestoreSessionOutcome::Restored(mut bootstrap) => {
                     bootstrap.prompt_capabilities = prompt_capabilities;
+                    bootstrap.was_restored = true;
                     info!("Session restored for agent {}: {}", agent_id, bootstrap.session_id);
                     return Ok(SessionBootstrapOutcome::Ready(bootstrap));
                 }
@@ -1559,6 +1678,7 @@ impl AcpAgent {
             model_selector: Self::parse_model_selector(config_options),
             reasoning_selector: Self::parse_reasoning_selector(config_options),
             prompt_capabilities: acp::PromptCapabilities::new(),
+            was_restored: false,
         })
     }
 
@@ -1678,6 +1798,88 @@ impl AcpAgent {
         })
     }
 
+    async fn apply_role_defaults(
+        conn: &ConnectionTo<agent_client_protocol::Agent>,
+        agent_id: &str,
+        bootstrap: &mut SessionBootstrap,
+        role_defaults: Option<&AcpRoleDefaults>,
+    ) {
+        if bootstrap.was_restored {
+            return;
+        }
+        let Some(defaults) = role_defaults else {
+            return;
+        };
+
+        if let Some(matched_model) = bootstrap.model_selector.as_ref().and_then(|sel| {
+            find_matching_select_option(&sel.options, defaults.default_model.as_deref())
+                .filter(|opt| opt.value != sel.current_value)
+                .cloned()
+        }) {
+            match tokio::time::timeout(
+                ROLE_DEFAULT_CONFIG_TIMEOUT,
+                Self::apply_session_config_option(conn, &bootstrap.session_id, &matched_model),
+            )
+            .await
+            {
+                Ok(Ok(selectors)) => {
+                    if selectors.model_selector.is_some() {
+                        bootstrap.model_selector = selectors.model_selector;
+                    }
+                    if selectors.reasoning_selector.is_some() {
+                        bootstrap.reasoning_selector = selectors.reasoning_selector;
+                    }
+                }
+                Ok(Err(err)) => {
+                    warn!(
+                        "Failed to apply role default model '{}' for agent {}: {}",
+                        matched_model.value, agent_id, err
+                    );
+                }
+                Err(_) => {
+                    warn!(
+                        "Timed out applying role default model '{}' for agent {} after {:?}",
+                        matched_model.value, agent_id, ROLE_DEFAULT_CONFIG_TIMEOUT
+                    );
+                }
+            }
+        }
+
+        if let Some(matched_reasoning) = bootstrap.reasoning_selector.as_ref().and_then(|sel| {
+            find_matching_select_option(&sel.options, defaults.default_reasoning.as_deref())
+                .filter(|opt| opt.value != sel.current_value)
+                .cloned()
+        }) {
+            match tokio::time::timeout(
+                ROLE_DEFAULT_CONFIG_TIMEOUT,
+                Self::apply_session_config_option(conn, &bootstrap.session_id, &matched_reasoning),
+            )
+            .await
+            {
+                Ok(Ok(selectors)) => {
+                    if selectors.model_selector.is_some() {
+                        bootstrap.model_selector = selectors.model_selector;
+                    }
+                    if selectors.reasoning_selector.is_some() {
+                        bootstrap.reasoning_selector = selectors.reasoning_selector;
+                    }
+                }
+                Ok(Err(err)) => {
+                    warn!(
+                        "Failed to apply role default reasoning '{}' for agent {}: {}",
+                        matched_reasoning.value, agent_id, err
+                    );
+                }
+                Err(_) => {
+                    warn!(
+                        "Timed out applying role default reasoning '{}' for agent {} after {:?}",
+                        matched_reasoning.value, agent_id, ROLE_DEFAULT_CONFIG_TIMEOUT
+                    );
+                }
+            }
+        }
+    }
+
     async fn emit_session_config_messages(
         message_sender: &broadcast::Sender<AcpMessage>,
         history: &Arc<tokio::sync::Mutex<Vec<AcpMessage>>>,
@@ -1727,6 +1929,7 @@ impl AcpAgent {
         queue_paused: Arc<AtomicBool>,
         session_id: acp::SessionId,
         prompt_capabilities: acp::PromptCapabilities,
+        pending_system_prompt: &mut Option<AcpSystemPromptConfig>,
         config_rx: &mut mpsc::Receiver<PendingConfigUpdate>,
         cancel_rx: &mut mpsc::Receiver<()>,
         terminal_manager: Arc<crate::acp_terminal::AcpTerminalManager>,
@@ -1739,6 +1942,26 @@ impl AcpAgent {
         );
 
         loop {
+            // Drain pending session config updates (model/reasoning changes) before starting
+            // the next queued prompt so a fast prompt never races ahead of a config update.
+            while let Ok(update) = config_rx.try_recv() {
+                let result = Self::apply_session_config_option(conn, &session_id, &update.option)
+                    .await
+                    .map_err(|err| format!("{err:#}"));
+
+                if let Ok(selectors) = &result {
+                    Self::emit_session_config_messages(
+                        message_sender,
+                        &history,
+                        selectors.model_selector.clone(),
+                        selectors.reasoning_selector.clone(),
+                    )
+                    .await;
+                }
+
+                let _ = update.response_tx.send(result);
+            }
+
             // Cancel signals only matter while a turn is in flight. Anything still buffered
             // here is stale, so drop it before the next queued prompt can start.
             while cancel_rx.try_recv().is_ok() {}
@@ -1822,6 +2045,7 @@ impl AcpAgent {
                     queued_item.prompt,
                     queued_item.attachments,
                     &prompt_capabilities,
+                    pending_system_prompt,
                     cancel_rx,
                     &terminal_manager,
                     &shutdown_sender,
@@ -1895,6 +2119,7 @@ impl AcpAgent {
         prompt: String,
         attachments: Vec<AcpPromptAttachment>,
         prompt_capabilities: &acp::PromptCapabilities,
+        pending_system_prompt: &mut Option<AcpSystemPromptConfig>,
         cancel_rx: &mut mpsc::Receiver<()>,
         terminal_manager: &Arc<crate::acp_terminal::AcpTerminalManager>,
         shutdown_sender: &Arc<tokio::sync::Mutex<Option<mpsc::Sender<oneshot::Sender<()>>>>>,
@@ -1907,7 +2132,10 @@ impl AcpAgent {
             return PromptTurnOutcome::Finished;
         }
 
-        let blocks = Self::prepare_prompt_blocks(prompt, attachments, prompt_capabilities);
+        let mut blocks = Self::prepare_prompt_blocks(prompt, attachments, prompt_capabilities);
+        if let Some(sys_prompt) = pending_system_prompt.take() {
+            blocks = prepend_system_instructions(&sys_prompt, blocks);
+        }
         let prompt_request = acp::PromptRequest::new(session_id.clone(), blocks);
 
         // Send the prompt request and keep its request ID so Stop can send both
@@ -2635,6 +2863,10 @@ impl AcpManager {
         env: Option<HashMap<String, String>>,
         resume_session_id: Option<String>,
         project_root: PathBuf,
+        role_id: Option<String>,
+        role_name: Option<String>,
+        system_prompt: Option<AcpSystemPromptConfig>,
+        role_defaults: Option<AcpRoleDefaults>,
     ) -> Result<AcpStartOutcome> {
         if self.agents.contains_key(&agent_id) {
             return Err(anyhow::anyhow!("Agent {} already running", agent_id));
@@ -2647,12 +2879,22 @@ impl AcpManager {
             self.fs_sender.clone(),
             self.acp_db.clone(),
         );
+        agent.set_role(role_id, role_name);
 
         info!(
-            "Starting ACP agent {} with command: {} {:?}, env: {:?}",
-            agent_id, cmd, args, env
+            "Starting ACP agent {} with command: {} {:?}",
+            agent_id, cmd, args
         );
-        let outcome = agent.start(cmd, args, env, resume_session_id).await?;
+        let outcome = agent
+            .start(
+                cmd,
+                args,
+                env,
+                resume_session_id,
+                system_prompt,
+                role_defaults,
+            )
+            .await?;
 
         self.agents.insert(agent_id, agent);
 
@@ -2772,6 +3014,18 @@ impl AcpManager {
 
     pub fn get_agent_session_id(&self, agent_id: &str) -> Option<String> {
         self.agents.get(agent_id).and_then(AcpAgent::session_id)
+    }
+
+    pub fn get_agent_role(&self, agent_id: &str) -> (Option<String>, Option<String>) {
+        self.agents
+            .get(agent_id)
+            .map(|agent| {
+                (
+                    agent.role_id().map(str::to_string),
+                    agent.role_name().map(str::to_string),
+                )
+            })
+            .unwrap_or((None, None))
     }
 
     pub async fn list_sessions(
@@ -3074,7 +3328,7 @@ for raw_line in sys.stdin:
             "cooperative".to_string(),
             log_path.to_string_lossy().to_string(),
         ];
-        agent.start("python3", &args, None, None).await.unwrap();
+        agent.start("python3", &args, None, None, None, None).await.unwrap();
 
         agent.send_prompt("long task".to_string(), vec![]).await.unwrap();
         assert!(
@@ -3148,7 +3402,7 @@ for raw_line in sys.stdin:
             log_path.to_string_lossy().to_string(),
             heartbeat_path.to_string_lossy().to_string(),
         ];
-        agent.start("python3", &args, None, None).await.unwrap();
+        agent.start("python3", &args, None, None, None, None).await.unwrap();
 
         agent.send_prompt("stuck task".to_string(), vec![]).await.unwrap();
         assert!(
@@ -3221,7 +3475,7 @@ for raw_line in sys.stdin:
             "terminal_wait".to_string(),
             log_path.to_string_lossy().to_string(),
         ];
-        agent.start("python3", &args, None, None).await.unwrap();
+        agent.start("python3", &args, None, None, None, None).await.unwrap();
 
         agent.send_prompt("run slow command".to_string(), vec![]).await.unwrap();
         assert!(
@@ -3257,6 +3511,335 @@ for raw_line in sys.stdin:
         );
 
         agent.stop().await;
+    }
+
+    #[tokio::test]
+    async fn role_defaults_and_system_prompt_applied_before_first_prompt_and_survive_config_error()
+    {
+        use super::{AcpRoleDefaults, AcpSystemPromptConfig, AcpSystemPromptMode};
+
+        const ROLE_MOCK_PY: &str = r#"
+import json
+import sys
+
+fail_config = sys.argv[1] == "fail_config"
+log_path = sys.argv[2]
+
+state = {"model": "claude-sonnet-4", "reasoning": "medium"}
+
+def config_options():
+    return [
+        {
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": state["model"],
+            "options": [
+                {"value": "claude-sonnet-4", "name": "Claude Sonnet 4"},
+                {"value": "claude-opus-4", "name": "Claude Opus 4"},
+            ],
+        },
+        {
+            "id": "reasoning",
+            "name": "Thinking",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": state["reasoning"],
+            "options": [
+                {"value": "medium", "name": "Medium"},
+                {"value": "high", "name": "High"},
+            ],
+        },
+    ]
+
+def log_event(ev):
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(ev) + "\n")
+        f.flush()
+
+def send(msg):
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": False},
+            },
+        })
+    elif method == "session/new":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessionId": "role-test-session",
+                "configOptions": config_options(),
+            },
+        })
+    elif method == "session/set_config_option":
+        cfg_id = params.get("configId")
+        val = params.get("value")
+        log_event({"event": "set_config", "config_id": cfg_id, "value": val})
+        if fail_config:
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32000, "message": "unsupported config option"},
+            })
+        else:
+            if cfg_id in state:
+                state[cfg_id] = val
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"configOptions": config_options()},
+            })
+    elif method == "session/prompt":
+        texts = [b.get("text", "") for b in params.get("prompt", [])]
+        log_event({
+            "event": "prompt",
+            "model": state["model"],
+            "reasoning": state["reasoning"],
+            "texts": texts,
+        })
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+"#;
+
+        // Case 1: role defaults are applied BEFORE start() returns and BEFORE turn 1,
+        // and system instructions are prepended on turn 1 only.
+        let project = tempfile::tempdir().unwrap();
+        let script_path = project.path().join("role_mock.py");
+        let log_path = project.path().join("events.jsonl");
+        std::fs::write(&script_path, ROLE_MOCK_PY).unwrap();
+
+        let (fs_tx, _fs_rx) = tokio::sync::mpsc::channel(8);
+        let mut agent = AcpAgent::new_with_project_root(
+            "role-test-1".to_string(),
+            "Role Mock".to_string(),
+            project.path().to_path_buf(),
+            fs_tx,
+            None,
+        );
+        let args = vec![
+            script_path.to_string_lossy().to_string(),
+            "ok".to_string(),
+            log_path.to_string_lossy().to_string(),
+        ];
+        agent
+            .start(
+                "python3",
+                &args,
+                None,
+                None,
+                Some(AcpSystemPromptConfig {
+                    text: "Act as Spec Drafter".to_string(),
+                    mode: AcpSystemPromptMode::Append,
+                }),
+                Some(AcpRoleDefaults {
+                    default_model: Some("claude-opus-4".to_string()),
+                    default_reasoning: Some("high".to_string()),
+                }),
+            )
+            .await
+            .unwrap();
+
+        // Already applied before start() returned!
+        let log_after_start = std::fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            log_after_start.contains("\"claude-opus-4\"") && log_after_start.contains("\"high\""),
+            "role defaults must be applied before start() returns, got:\n{}",
+            log_after_start
+        );
+
+        agent
+            .send_prompt("first".to_string(), vec![])
+            .await
+            .unwrap();
+        agent
+            .send_prompt("second".to_string(), vec![])
+            .await
+            .unwrap();
+
+        assert!(
+            wait_for_condition(std::time::Duration::from_secs(5), || {
+                std::fs::read_to_string(&log_path)
+                    .map(|s| s.matches("\"event\": \"prompt\"").count() >= 2)
+                    .unwrap_or(false)
+            })
+            .await,
+            "expected two prompt turns to complete"
+        );
+
+        let events: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let prompts: Vec<&serde_json::Value> =
+            events.iter().filter(|e| e["event"] == "prompt").collect();
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts[0]["model"], "claude-opus-4");
+        assert_eq!(prompts[0]["reasoning"], "high");
+        assert_eq!(
+            prompts[0]["texts"],
+            serde_json::json!([
+                "<system-instructions data-source=\"anycode\">\nAct as Spec Drafter\n</system-instructions>",
+                "first"
+            ])
+        );
+        assert_eq!(prompts[1]["texts"], serde_json::json!(["second"]));
+        agent.stop().await;
+
+        // Case 2: failing set_config_option must not block start() or prompt execution.
+        let log_path_fail = project.path().join("events_fail.jsonl");
+        let (fs_tx2, _fs_rx2) = tokio::sync::mpsc::channel(8);
+        let mut agent2 = AcpAgent::new_with_project_root(
+            "role-test-2".to_string(),
+            "Role Mock Fail".to_string(),
+            project.path().to_path_buf(),
+            fs_tx2,
+            None,
+        );
+        let args2 = vec![
+            script_path.to_string_lossy().to_string(),
+            "fail_config".to_string(),
+            log_path_fail.to_string_lossy().to_string(),
+        ];
+        agent2
+            .start(
+                "python3",
+                &args2,
+                None,
+                None,
+                None,
+                Some(AcpRoleDefaults {
+                    default_model: Some("claude-opus-4".to_string()),
+                    default_reasoning: None,
+                }),
+            )
+            .await
+            .unwrap();
+        agent2
+            .send_prompt("still works".to_string(), vec![])
+            .await
+            .unwrap();
+        assert!(
+            wait_for_condition(std::time::Duration::from_secs(5), || {
+                std::fs::read_to_string(&log_path_fail)
+                    .map(|s| s.contains("\"still works\""))
+                    .unwrap_or(false)
+            })
+            .await,
+            "prompt must still succeed after non-fatal role default config error"
+        );
+        agent2.stop().await;
+    }
+}
+
+#[cfg(test)]
+mod system_prompt_tests {
+    use super::{
+        AcpSelectOption, AcpSystemPromptConfig, AcpSystemPromptMode, acp,
+        find_matching_select_option, format_system_instructions_block, prepend_system_instructions,
+    };
+
+    #[test]
+    fn format_system_instructions_handles_empty_append_and_override() {
+        let empty = AcpSystemPromptConfig {
+            text: "   \n\t ".to_string(),
+            mode: AcpSystemPromptMode::Append,
+        };
+        assert_eq!(format_system_instructions_block(&empty), None);
+
+        let append_cfg = AcpSystemPromptConfig {
+            text: "  Follow AGENTS.md  ".to_string(),
+            mode: AcpSystemPromptMode::Append,
+        };
+        assert_eq!(
+            format_system_instructions_block(&append_cfg).as_deref(),
+            Some(
+                "<system-instructions data-source=\"anycode\">\nFollow AGENTS.md\n</system-instructions>"
+            )
+        );
+
+        let override_cfg = AcpSystemPromptConfig {
+            text: "Only review diffs".to_string(),
+            mode: AcpSystemPromptMode::Override,
+        };
+        let formatted = format_system_instructions_block(&override_cfg).expect("override block");
+        assert!(
+            formatted
+                .starts_with("<system-instructions data-source=\"anycode\" mode=\"override\">")
+        );
+        assert!(formatted.contains("Only review diffs"));
+        assert!(formatted.ends_with("</system-instructions>"));
+    }
+
+    #[test]
+    fn prepend_system_instructions_inserts_before_user_prompt_block() {
+        let cfg = AcpSystemPromptConfig {
+            text: "Act as Spec Drafter".to_string(),
+            mode: AcpSystemPromptMode::Append,
+        };
+        let blocks = prepend_system_instructions(&cfg, vec![acp::ContentBlock::from("Draft spec")]);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(
+            blocks[0],
+            acp::ContentBlock::from(
+                "<system-instructions data-source=\"anycode\">\nAct as Spec Drafter\n</system-instructions>"
+            )
+        );
+        assert_eq!(blocks[1], acp::ContentBlock::from("Draft spec"));
+
+        let empty = AcpSystemPromptConfig {
+            text: "   ".to_string(),
+            mode: AcpSystemPromptMode::Override,
+        };
+        let unchanged = prepend_system_instructions(&empty, vec![acp::ContentBlock::from("hello")]);
+        assert_eq!(unchanged, vec![acp::ContentBlock::from("hello")]);
+    }
+
+    #[test]
+    fn find_matching_select_option_matches_value_and_name_case_insensitively() {
+        let options = vec![
+            AcpSelectOption {
+                config_id: "model".to_string(),
+                value: "claude-sonnet-4".to_string(),
+                name: "Claude Sonnet 4".to_string(),
+                description: None,
+            },
+            AcpSelectOption {
+                config_id: "model".to_string(),
+                value: "claude-opus-4".to_string(),
+                name: "Claude Opus 4".to_string(),
+                description: None,
+            },
+        ];
+
+        assert_eq!(
+            find_matching_select_option(&options, Some("CLAUDE-OPUS-4")).map(|o| o.value.as_str()),
+            Some("claude-opus-4")
+        );
+        assert_eq!(
+            find_matching_select_option(&options, Some("claude sonnet 4"))
+                .map(|o| o.value.as_str()),
+            Some("claude-sonnet-4")
+        );
+        assert!(find_matching_select_option(&options, Some("unknown")).is_none());
+        assert!(find_matching_select_option(&options, Some("   ")).is_none());
+        assert!(find_matching_select_option(&options, None).is_none());
     }
 }
 

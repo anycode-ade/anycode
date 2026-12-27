@@ -40,8 +40,15 @@ export const AcpAvatar: React.FC<AcpAvatarProps> = ({
   }, [type, agentId, agentTitle, avatar]);
 
   const effectiveAvatar = avatar || agentAvatar;
+  const [imageFailed, setImageFailed] = useState(false);
+
+  useEffect(() => {
+    setImageFailed(false);
+  }, [effectiveAvatar]);
+
   const agentLabel = agentTitle || 'Agent';
-  const hasImage = Boolean(type === 'user' ? userAvatar : effectiveAvatar);
+  const showAgentImage = Boolean(effectiveAvatar && !imageFailed);
+  const hasImage = Boolean(type === 'user' ? userAvatar : showAgentImage);
 
   if (type === 'user') {
     const titleText = userName ? `You (${userName})` : 'You';
@@ -62,8 +69,13 @@ export const AcpAvatar: React.FC<AcpAvatarProps> = ({
       title={agentLabel}
       aria-label={agentLabel}
     >
-      {effectiveAvatar ? (
-        <img src={effectiveAvatar} alt={agentLabel} className="acp-avatar-image" />
+      {showAgentImage && effectiveAvatar ? (
+        <img
+          src={effectiveAvatar}
+          alt={agentLabel}
+          className="acp-avatar-image"
+          onError={() => setImageFailed(true)}
+        />
       ) : (
         <AgentIcon name={agentTitle} id={agentId} size={effectiveIconSize} />
       )}

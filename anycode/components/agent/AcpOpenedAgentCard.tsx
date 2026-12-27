@@ -136,13 +136,18 @@ export const AcpOpenedAgentCard: React.FC<AcpOpenedAgentCardProps> = ({
 
       <div className="acp-pane-opened-body">
         <div className={`acp-pane-opened-icon-box ${hasAvatar ? 'has-avatar' : ''} ${isWorking ? 'is-working' : ''}`}>
-          <AcpAvatar type="agent" agentId={session.agentId} agentTitle={baseName} size={20} />
+          <AcpAvatar type="agent" agentId={session.agentId} agentTitle={baseName} avatar={session.avatar} size={20} />
         </div>
 
         <div className="acp-pane-opened-content">
           <div className="acp-pane-opened-header">
             <div className="acp-pane-opened-identity">
               <span className="acp-pane-opened-name" title={baseName}>{baseName}</span>
+              {session.roleName && (
+                <span className="acp-pane-opened-role-badge" title={`Role: ${session.roleName}`}>
+                  {session.roleName}
+                </span>
+              )}
             </div>
           </div>
 

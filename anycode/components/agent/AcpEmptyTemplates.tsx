@@ -13,6 +13,8 @@ interface AcpEmptyTemplatesProps {
   agentId?: string;
   agentTitle?: string;
   agentAuthors?: string[];
+  roleName?: string;
+  roleAvatar?: string;
 }
 
 export const AcpEmptyTemplates: React.FC<AcpEmptyTemplatesProps> = ({
@@ -21,6 +23,8 @@ export const AcpEmptyTemplates: React.FC<AcpEmptyTemplatesProps> = ({
   agentId,
   agentTitle,
   agentAuthors,
+  roleName,
+  roleAvatar,
 }) => {
   const templates = useAgentTemplates();
   const [isCustomizing, setIsCustomizing] = useState(false);
@@ -63,7 +67,7 @@ export const AcpEmptyTemplates: React.FC<AcpEmptyTemplatesProps> = ({
       <div className="acp-empty-templates-header">
         <div className="acp-empty-templates-brand">
           <div className="acp-empty-templates-logo">
-            <AcpAvatar type="agent" agentId={agentId} agentTitle={agentTitle} size={28} />
+            <AcpAvatar type="agent" agentId={agentId} agentTitle={agentTitle} avatar={roleAvatar} size={28} />
           </div>
           <div className="acp-empty-templates-meta">
             <div className="acp-empty-templates-title-line">
@@ -71,6 +75,11 @@ export const AcpEmptyTemplates: React.FC<AcpEmptyTemplatesProps> = ({
               {profileName && (
                 <span className="acp-empty-templates-profile" title={`Profile: ${profileName}`}>
                   {profileName}
+                </span>
+              )}
+              {roleName && (
+                <span className="acp-empty-templates-role" title={`Role: ${roleName}`}>
+                  {roleName}
                 </span>
               )}
             </div>

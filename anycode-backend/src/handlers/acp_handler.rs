@@ -21,6 +21,16 @@ pub struct AcpStartRequest {
     pub resume_session_id: Option<String>,
     #[serde(default)]
     pub project_id: Option<String>,
+    #[serde(default)]
+    pub role_id: Option<String>,
+    #[serde(default)]
+    pub role_name: Option<String>,
+    #[serde(default)]
+    pub system_prompt: Option<crate::acp::AcpSystemPromptConfig>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub default_reasoning: Option<String>,
 }
 
 pub async fn handle_acp_start(
@@ -29,7 +39,6 @@ pub async fn handle_acp_start(
     ack: AckSender,
     state: State<AppState>,
 ) {
-    info!("handle_acp_start {:?}", request);
     let AcpStartRequest {
         agent_id,
         agent_name,
@@ -38,7 +47,23 @@ pub async fn handle_acp_start(
         env,
         resume_session_id,
         project_id,
+        role_id,
+        role_name,
+        system_prompt,
+        default_model,
+        default_reasoning,
     } = request;
+    info!(
+        agent_id = %agent_id,
+        agent_name = %agent_name,
+        command = %command,
+        role_id = ?role_id,
+        role_name = ?role_name,
+        has_system_prompt = system_prompt.as_ref().is_some_and(|p| !p.text.trim().is_empty()),
+        default_model = ?default_model,
+        default_reasoning = ?default_reasoning,
+        "handle_acp_start"
+    );
     let project_id = match project_id {
         Some(project_id) => project_id,
         None => match state.active_project_id(socket.id.as_str()).await {
@@ -59,6 +84,15 @@ pub async fn handle_acp_start(
             error_ack!(ack, &agent_id, "Agent {} already running", agent_id);
         }
 
+        let role_defaults = if default_model.is_some() || default_reasoning.is_some() {
+            Some(crate::acp::AcpRoleDefaults {
+                default_model,
+                default_reasoning,
+            })
+        } else {
+            None
+        };
+
         let start_result = acp_manager
             .start_agent(
                 agent_id.clone(),
@@ -68,6 +102,10 @@ pub async fn handle_acp_start(
                 Some(env),
                 resume_session_id,
                 project_root,
+                role_id,
+                role_name,
+                system_prompt,
+                role_defaults,
             )
             .await;
 
@@ -674,10 +712,13 @@ pub async fn handle_acp_list(ack: AckSender, state: State<AppState>) {
     let mut agents_json: Vec<serde_json::Value> = Vec::new();
     for (id, name) in &agents {
         let queue = acp_manager.get_agent_queue(id).await.unwrap_or_default();
+        let (role_id, role_name) = acp_manager.get_agent_role(id);
         agents_json.push(json!({
             "id": id,
             "project_id": project_ids.get(id),
             "name": name,
+            "role_id": role_id,
+            "role_name": role_name,
             "is_processing": acp_manager.is_agent_processing(id),
             "queue": queue,
         }));
@@ -768,10 +809,13 @@ pub async fn handle_acp_reconnect(socket: SocketRef, ack: AckSender, state: Stat
     for (id, name) in &agents {
         let queue = acp_manager.get_agent_queue(id).await.unwrap_or_default();
         let session_id = acp_manager.get_agent_session_id(id);
+        let (role_id, role_name) = acp_manager.get_agent_role(id);
         agents_json.push(json!({
             "id": id,
             "project_id": project_ids.get(id),
             "name": name,
+            "role_id": role_id,
+            "role_name": role_name,
             "session_id": session_id,
             "is_processing": acp_manager.is_agent_processing(id),
             "queue": queue,

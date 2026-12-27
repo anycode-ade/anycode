@@ -9,6 +9,7 @@ import type {
     AcpAgent,
     AcpSession,
     AcpSessionSummary,
+    AgentRole,
     FileSearchResult,
     OpenFileInfo,
     WorkspaceFileInfo,
@@ -60,7 +61,7 @@ type AgentPanelProps = {
     onSaveAgents: (agentList: AcpAgent[], defaultAgentId: string | null) => void;
     onCloseSettings: () => void;
     onResumeSettingsSession: (agent: AcpAgent, sessionId: string, projectId?: string) => void;
-    onStartSpecificAgent: (agent: AcpAgent, projectId?: string) => string | null | undefined;
+    onStartSpecificAgent: (agent: AcpAgent, projectId?: string, role?: AgentRole | null) => string | null | undefined;
     onOpenSettings: () => void;
     onOpenFile: (path: string, line?: number, column?: number) => void;
     onOpenFileDiff: (path: string, line?: number, column?: number) => void;
@@ -222,6 +223,8 @@ const AgentPanelComponent = ({
                     agentId={selectedSession.agentId}
                     title={selectedSessionDisplay?.fullName ?? selectedSession.agentId}
                     agentAuthors={selectedSessionDisplay?.authors}
+                    roleName={selectedSession.roleName}
+                    roleAvatar={selectedSession.avatar}
                     projectName={selectedSessionProject?.name}
                     projectPath={selectedSessionProject?.root}
                     isConnected={selectedSession.isActive && isConnected}

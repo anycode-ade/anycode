@@ -254,6 +254,8 @@ export interface AcpSession {
     agentName: string;
     profile?: string;
     avatar?: string;
+    roleId?: string;
+    roleName?: string;
     sessionId?: string;
     projectId?: string;
     agentConfigId?: string;
