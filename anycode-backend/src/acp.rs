@@ -58,9 +58,17 @@ pub(crate) fn find_matching_select_option<'a>(
     options
         .iter()
         .find(|opt| opt.value == target)
-        .or_else(|| options.iter().find(|opt| opt.value.to_lowercase() == target_lower))
+        .or_else(|| {
+            options
+                .iter()
+                .find(|opt| opt.value.to_lowercase() == target_lower)
+        })
         .or_else(|| options.iter().find(|opt| opt.name == target))
-        .or_else(|| options.iter().find(|opt| opt.name.to_lowercase() == target_lower))
+        .or_else(|| {
+            options
+                .iter()
+                .find(|opt| opt.name.to_lowercase() == target_lower)
+        })
 }
 
 pub(crate) fn format_system_instructions_block(cfg: &AcpSystemPromptConfig) -> Option<String> {
@@ -3679,10 +3687,8 @@ for line in sys.stdin:
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        let prompts: Vec<&serde_json::Value> = events
-            .iter()
-            .filter(|e| e["event"] == "prompt")
-            .collect();
+        let prompts: Vec<&serde_json::Value> =
+            events.iter().filter(|e| e["event"] == "prompt").collect();
         assert_eq!(prompts.len(), 2);
         assert_eq!(prompts[0]["model"], "claude-opus-4");
         assert_eq!(prompts[0]["reasoning"], "high");
@@ -3746,8 +3752,7 @@ for line in sys.stdin:
 mod system_prompt_tests {
     use super::{
         AcpSelectOption, AcpSystemPromptConfig, AcpSystemPromptMode, acp,
-        find_matching_select_option, format_system_instructions_block,
-        prepend_system_instructions,
+        find_matching_select_option, format_system_instructions_block, prepend_system_instructions,
     };
 
     #[test]
@@ -3775,7 +3780,8 @@ mod system_prompt_tests {
         };
         let formatted = format_system_instructions_block(&override_cfg).expect("override block");
         assert!(
-            formatted.starts_with("<system-instructions data-source=\"anycode\" mode=\"override\">")
+            formatted
+                .starts_with("<system-instructions data-source=\"anycode\" mode=\"override\">")
         );
         assert!(formatted.contains("Only review diffs"));
         assert!(formatted.ends_with("</system-instructions>"));
@@ -3801,8 +3807,7 @@ mod system_prompt_tests {
             text: "   ".to_string(),
             mode: AcpSystemPromptMode::Override,
         };
-        let unchanged =
-            prepend_system_instructions(&empty, vec![acp::ContentBlock::from("hello")]);
+        let unchanged = prepend_system_instructions(&empty, vec![acp::ContentBlock::from("hello")]);
         assert_eq!(unchanged, vec![acp::ContentBlock::from("hello")]);
     }
 
